@@ -115,18 +115,18 @@ export class GOSolver extends WorkerCoordinator<WorkerCommand, WorkerResult> {
   }
 
   /**
-   * The options set for this browser: `localStorage['go-solver-kernel'] = 'on'`
-   * turns the kernel on, `localStorage['go-solver-kernel-report-ms']` sets its
-   * report interval and `localStorage['go-solver-log'] = 'on'` logs each solve.
+   * The options set for this browser. Preview build: the kernel and the log line
+   * are on unless `localStorage['go-solver-kernel']` / `['go-solver-log']` is
+   * 'off'; `localStorage['go-solver-kernel-report-ms']` sets the report interval.
    */
   static requestedOptions(): GOSolverOptions {
     try {
       const storage = globalThis.localStorage
       const reportMs = Number(storage?.getItem('go-solver-kernel-report-ms'))
       return {
-        kernel: storage?.getItem('go-solver-kernel') === 'on',
+        kernel: storage?.getItem('go-solver-kernel') !== 'off',
         ...(reportMs > 0 ? { kernelReportMs: reportMs } : {}),
-        log: storage?.getItem('go-solver-log') === 'on',
+        log: storage?.getItem('go-solver-log') !== 'off',
       }
     } catch {
       return {}
