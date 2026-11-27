@@ -1,0 +1,211 @@
+import { allArtifactSlotKeys } from '@genshin-optimizer/gi/consts'
+import type { NumNode, OptNode } from '@genshin-optimizer/gi/wr'
+import {
+  constant,
+  dynRead,
+  frac,
+  max,
+  min,
+  prod,
+  res,
+  sum,
+  threshold,
+} from '@genshin-optimizer/gi/wr'
+import type { ArtifactsBySlot, RequestFilter } from '../common.js'
+import { countBuilds } from '../common.js'
+import type { Interim, Setup } from '../type.js'
+import { ComputeWorker } from './ComputeWorker.js'
+
+const TOP_N = 4
+
+/** Deterministic stats per piece (sums can tie across slots); two sets, alternating. */
+function artsWith(perSlot: number): ArtifactsBySlot {
+  return {
+    base: { atk: 340, hp: 4780, critRate: 5 },
+    values: Object.fromEntries(
+      allArtifactSlotKeys.map((slot, s) => [
+        slot,
+        [...Array(perSlot).keys()].map((i) => {
+          const h = s * 1013 + i * 7919 + slot.length * 31
+          const stat = (scale: number, step: number) =>
+            scale + ((h * step) % 1000) / 10 + ((h * (step + 3)) % 97) / 970
+          return {
+            id: `${slot}-${i}`,
+            set: i % 2 ? 'GladiatorsFinale' : 'NoblesseOblige',
+            values: {
+              atk: stat(10, 37),
+              hp: stat(200, 53),
+              critRate: stat(3, 11),
+            },
+          }
+        }),
+      ])
+    ) as unknown as ArtifactsBySlot['values'],
+  }
+}
+
+/** Every numeric op the kernel lowers: sum, prod, min, max, frac, res, threshold. */
+function objective(): NumNode {
+  const atk = dynRead('atk')
+  const hp = dynRead('hp')
+  const crit = dynRead('critRate')
+  return prod(
+    sum(prod(atk, constant(1e8)), prod(hp, constant(1e4)), crit),
+    res(frac(hp, atk)),
+    max(constant(1), min(crit, constant(30))),
+    sum(
+      constant(1),
+      threshold(crit, constant(20), constant(0.001), constant(0))
+    )
+  )
+}
+
+const everything = Object.fromEntries(
+  allArtifactSlotKeys.map((slot) => [
+    slot,
+    { kind: 'exclude', sets: new Set() },
+  ])
+) as RequestFilter
+
+type Options = {
+  minCrit?: number
+  floor?: number
+  perSlot?: number
+  /** the kernel's report interval; 0 reports at every look at the clock */
+  reportMs?: number
+  /** a threshold that arrives with the first report, as another worker's would */
+  lateFloor?: number
+}
+
+/** Solve `filters` on one worker and return its top N, plus the counts it reported. */
+async function run(
+  kernel: boolean,
+  filters: RequestFilter[],
+  { minCrit, floor, perSlot = 4, reportMs, lateFloor }: Options = {}
+) {
+  const reports: Interim[] = []
+  const setup: Setup = {
+    command: 'setup',
+    arts: artsWith(perSlot),
+    optTarget: objective() as OptNode,
+    constraints:
+      minCrit === undefined
+        ? []
+        : [{ value: dynRead('critRate') as OptNode, min: minCrit }],
+    plotBase: undefined,
+    topN: TOP_N,
+    kernel,
+    kernelReportMs: reportMs,
+  }
+  const worker = new ComputeWorker(setup, (r) => {
+    reports.push(r)
+    if (lateFloor !== undefined && reports.length === 1)
+      worker.setThreshold(lateFloor)
+  })
+  if (floor !== undefined) worker.setThreshold(floor)
+  for (const filter of filters) await worker.compute(filter)
+  worker.refresh(true)
+  const builds = worker.builds.map((b) => ({
+    value: b.value,
+    ids: b.artifactIds.join(','),
+  }))
+  const seen = reports.reduce((n, r) => n + r.tested + r.skipped, 0)
+  return {
+    builds,
+    seen,
+    reports: reports.length,
+    total: countBuilds(setup.arts),
+  }
+}
+
+type Kept = Awaited<ReturnType<typeof run>>['builds']
+
+/**
+ * The same values in the same order, and the same builds behind each value:
+ * tied builds come out in the order each search met them.
+ */
+function expectSame(got: Kept, want: Kept) {
+  expect(got.map((b) => b.value)).toEqual(want.map((b) => b.value))
+  const byValue = (builds: Kept) =>
+    builds.map((b) =>
+      builds
+        .filter((o) => o.value === b.value)
+        .map((o) => o.ids)
+        .sort()
+    )
+  expect(byValue(got)).toEqual(byValue(want))
+}
+
+describe('ComputeWorker with the kernel', () => {
+  it('keeps the same builds as enumerating every build', async () => {
+    const got = await run(true, [everything])
+    expect(got.builds).toHaveLength(TOP_N)
+    expectSame(got.builds, (await run(false, [everything])).builds)
+  })
+
+  it('keeps the same builds across several filters', async () => {
+    // flower split by set: disjoint, together the whole space
+    const filters = ['GladiatorsFinale', 'NoblesseOblige'].map(
+      (set) =>
+        ({
+          ...everything,
+          flower: { kind: 'required', sets: new Set([set]) },
+        }) as RequestFilter
+    )
+    expectSame(
+      (await run(true, filters)).builds,
+      (await run(false, filters)).builds
+    )
+  })
+
+  it('enforces constraints the same way', async () => {
+    const got = await run(true, [everything], { minCrit: 30 })
+    expect(got.builds.length).toBeGreaterThan(0)
+    expectSame(
+      got.builds,
+      (await run(false, [everything], { minCrit: 30 })).builds
+    )
+  })
+
+  it('starts from the threshold another worker reached', async () => {
+    const all = (await run(false, [everything])).builds
+    // the 2nd best value: only the builds at or above it may be kept
+    const floor = all[1]!.value
+    const got = await run(true, [everything], { floor })
+    expectSame(
+      got.builds,
+      all.filter((b) => b.value >= floor)
+    )
+  })
+
+  it('reports every build as tested or skipped', async () => {
+    const got = await run(true, [everything])
+    expect(got.seen).toBe(got.total)
+  })
+
+  it('reports inside a filter and keeps the same builds', async () => {
+    // 8 pieces per slot: 64 (sands, goblet) blocks, a look at the clock per 16
+    const got = await run(true, [everything], { perSlot: 8, reportMs: 0 })
+    expect(got.reports).toBeGreaterThan(2)
+    expect(got.seen).toBe(got.total)
+    expectSame(
+      got.builds,
+      (await run(false, [everything], { perSlot: 8 })).builds
+    )
+  })
+
+  it('takes in a threshold that arrives inside a filter', async () => {
+    const all = (await run(false, [everything], { perSlot: 8 })).builds
+    const lateFloor = all[1]!.value
+    const got = await run(true, [everything], {
+      perSlot: 8,
+      reportMs: 0,
+      lateFloor,
+    })
+    expectSame(
+      got.builds,
+      all.filter((b) => b.value >= lateFloor)
+    )
+    expect(got.seen).toBe(got.total)
+  })
+})

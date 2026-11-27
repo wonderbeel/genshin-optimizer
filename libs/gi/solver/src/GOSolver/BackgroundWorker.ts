@@ -35,7 +35,7 @@ async function handleEvent(e: MessageEvent<WorkerCommand>): Promise<void> {
       }
       break
     case 'iterate':
-      computeWorker.compute(data.filter)
+      await computeWorker.compute(data.filter)
       break
     case 'threshold': {
       splitWorker.setThreshold(data.threshold)
@@ -69,11 +69,16 @@ async function handleEvent(e: MessageEvent<WorkerCommand>): Promise<void> {
       break
     }
     case 'setup':
-      try {
-        splitWorker = new BNBSplitWorker(data, (x) => postMessage(x))
-      } catch {
+      // the kernel bounds inside each filter; the LP split costs more per filter
+      // than the kernel takes to search one
+      if (data.kernel)
         splitWorker = new DefaultSplitWorker(data, (x) => postMessage(x))
-      }
+      else
+        try {
+          splitWorker = new BNBSplitWorker(data, (x) => postMessage(x))
+        } catch {
+          splitWorker = new DefaultSplitWorker(data, (x) => postMessage(x))
+        }
       computeWorker = new ComputeWorker(data, (x) => postMessage(x))
       break
     default:

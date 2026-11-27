@@ -1,5 +1,5 @@
 import { optimize } from '@genshin-optimizer/gi/wr'
-import { pruneAll, pruneExclusion } from '../common.js'
+import { countBuilds, pruneAll, pruneExclusion } from '../common.js'
 import { WorkerCoordinator } from '../coordinator.js'
 import type {
   Count,
@@ -10,6 +10,24 @@ import type {
   WorkerCommand,
   WorkerResult,
 } from '../type.js'
+
+/**
+ * Filters per worker with the kernel. Its search does the bounding inside a
+ * filter, so the split only has to share the work out: a few filters per worker
+ * even out their uneven cost without making the split itself the bottleneck.
+ */
+const KERNEL_FILTERS_PER_WORKER = 6
+
+export type GOSolverOptions = {
+  /** search filters with the kernel (`kernel/`) instead of enumerating them */
+  kernel?: boolean
+  /**
+   * With the kernel: ms between progress reports inside a filter, each followed
+   * by a look at the threshold the other workers reached (default 100;
+   * `Infinity` reports once per filter)
+   */
+  kernelReportMs?: number
+}
 
 export class GOSolver extends WorkerCoordinator<WorkerCommand, WorkerResult> {
   private maxIterateSize = 32_000_000
@@ -30,7 +48,8 @@ export class GOSolver extends WorkerCoordinator<WorkerCommand, WorkerResult> {
   constructor(
     problem: OptProblemInput,
     status: GOSolver['status'],
-    numWorker: number
+    numWorker: number,
+    { kernel = false, kernelReportMs }: GOSolverOptions = {}
   ) {
     const workers = Array(numWorker)
       .fill(Number.NaN)
@@ -68,7 +87,34 @@ export class GOSolver extends WorkerCoordinator<WorkerCommand, WorkerResult> {
       val: Number.NEGATIVE_INFINITY,
     })
 
-    this.notifiedBroadcast(this.preprocess(problem))
+    const setup = this.preprocess(problem)
+    if (kernel)
+      this.maxIterateSize = Math.max(
+        this.maxIterateSize,
+        Math.ceil(
+          countBuilds(setup.arts) / (numWorker * KERNEL_FILTERS_PER_WORKER)
+        )
+      )
+
+    this.notifiedBroadcast({ ...setup, kernel, kernelReportMs })
+  }
+
+  /**
+   * The options set for this browser: `localStorage['go-solver-kernel'] = 'on'`
+   * turns the kernel on, `localStorage['go-solver-kernel-report-ms']` sets its
+   * report interval.
+   */
+  static requestedOptions(): GOSolverOptions {
+    try {
+      const storage = globalThis.localStorage
+      const reportMs = Number(storage?.getItem('go-solver-kernel-report-ms'))
+      return {
+        kernel: storage?.getItem('go-solver-kernel') === 'on',
+        ...(reportMs > 0 ? { kernelReportMs: reportMs } : {}),
+      }
+    } catch {
+      return {}
+    }
   }
 
   async solve() {

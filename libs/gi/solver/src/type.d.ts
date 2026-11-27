@@ -35,6 +35,10 @@ export interface Setup {
   constraints: { value: OptNode; min: number }[]
   plotBase: OptNode | undefined
   topN: number
+  /** search filters with the kernel instead of enumerating them */
+  kernel?: boolean
+  /** with the kernel: ms between progress reports inside a filter (default 100) */
+  kernelReportMs?: number
 }
 export interface Split {
   command: 'split'
