@@ -8,6 +8,7 @@ import { optimize } from '@genshin-optimizer/gi/wr'
 import type { ArtifactsBySlot } from '../common.js'
 
 import { CIRCLET, FLOWER, GOBLET, PLUME, prepareGrid, SANDS } from './grid.js'
+import type { Program } from './program.js'
 import { compileProgram } from './program.js'
 import { seedBound } from './seed.js'
 import type { KernelBuild, KernelResult, Prepared } from './solve.js'
@@ -32,16 +33,43 @@ export type KernelInput = {
 }
 
 /**
+ * Programs by the node array they were lowered from. A worker solves filter
+ * after filter with the same nodes, and optimizing and lowering them again per
+ * filter was most of what a small filter cost.
+ */
+const PROGRAMS = new WeakMap<
+  readonly OptNode[],
+  { minimum: readonly number[]; p: Program }
+>()
+
+function programFor(
+  nodes: readonly OptNode[],
+  minimum: readonly number[]
+): Program {
+  const hit = PROGRAMS.get(nodes)
+  if (
+    hit !== undefined &&
+    hit.minimum.length === minimum.length &&
+    hit.minimum.every((m, i) => Object.is(m, minimum[i]))
+  ) {
+    return hit.p
+  }
+  const optimized = optimize(
+    nodes.map((n) => n as never),
+    {},
+    () => false
+  ) as unknown as OptNode[]
+  const p = compileProgram(optimized, minimum)
+  PROGRAMS.set(nodes, { minimum: [...minimum], p })
+  return p
+}
+
+/**
  * `input` compiled and measured: the program, the per-key base stats and every
  * grid prepared for the bounds.
  */
 export function prepareKernel(input: KernelInput): Prepared {
-  const nodes = optimize(
-    input.nodes.map((n) => n as never),
-    {},
-    () => false
-  ) as unknown as OptNode[]
-  const p = compileProgram(nodes, input.minimum)
+  const p = programFor(input.nodes, input.minimum)
 
   const base = new Float64Array(p.keys.length)
   for (let k = 0; k < p.keys.length; k++) {
@@ -87,7 +115,9 @@ export function solveKernel(input: KernelInput): KernelResult {
     solve.walkGrid(g)
   }
   solve.flush()
-  return resultOf(prep, solve, t0, tSeed, tWalk)
+  const result = resultOf(prep, solve, t0, tSeed, tWalk)
+  solve.release()
+  return result
 }
 
 /** Where a solve is, for a progress report. */
@@ -152,5 +182,7 @@ export async function solveKernelAsync(
     }
   }
   solve.flush()
-  return resultOf(prep, solve, t0, tSeed, tWalk)
+  const result = resultOf(prep, solve, t0, tSeed, tWalk)
+  solve.release()
+  return result
 }

@@ -82,11 +82,11 @@ export function generatedFor(p: Program): Generated {
 /** Passes already compiled in this worker, by their source. */
 const BY_SOURCE = new Map<string, unknown>()
 
-function cached(params: string, body: string): unknown {
-  const key = `${params}\n${body}`
+function cached(name: string, params: string, body: string): unknown {
+  const key = `${name}(${params})\n${body}`
   let fn = BY_SOURCE.get(key)
   if (fn === undefined) {
-    fn = compile(params, body)
+    fn = compile(name, params, body)
     BY_SOURCE.set(key, fn)
   }
   return fn
@@ -95,9 +95,17 @@ function cached(params: string, body: string): unknown {
 /** Build the passes of `p`: the source of each, then one `Function` each. */
 function generate(p: Program): Generated {
   return {
-    scalar: cached('lo, hi', scalarBody(p)) as Generated['scalar'],
-    lanes: cached('v', lanesBody(p)) as Generated['lanes'],
-    intervals: cached('lo, hi', intervalsBody(p)) as Generated['intervals'],
+    scalar: cached(
+      'scalarBound',
+      'lo, hi',
+      scalarBody(p)
+    ) as Generated['scalar'],
+    lanes: cached('laneEval', 'v', lanesBody(p)) as Generated['lanes'],
+    intervals: cached(
+      'intervals',
+      'lo, hi',
+      intervalsBody(p)
+    ) as Generated['intervals'],
   }
 }
 
@@ -105,7 +113,7 @@ function generate(p: Program): Generated {
  * `body` as a function of `params`, with `LANES` and `res` in scope so the body
  * reads like the interpreted pass it mirrors (and like `precompute`'s).
  */
-function compile(params: string, body: string): unknown {
+function compile(name: string, params: string, body: string): unknown {
   const indented = body
     .split('\n')
     .map((line) => (line === '' ? line : `  ${line}`))
@@ -113,7 +121,7 @@ function compile(params: string, body: string): unknown {
   const factory = new Function(
     'LANES',
     'res',
-    `"use strict";\nreturn function (${params}) {\n${indented}\n}`
+    `"use strict";\nreturn function ${name}(${params}) {\n${indented}\n}`
   )
   return factory(LANES, resFn)
 }

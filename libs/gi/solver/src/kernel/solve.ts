@@ -20,7 +20,7 @@
  * is where most of the skipping happens.
  */
 import type { Interval } from './bounds.js'
-import { bound, hopeless, makeInterval, setKeyRange } from './bounds.js'
+import { bound, hopeless, makeInterval } from './bounds.js'
 import { Lanes } from './evaluate.js'
 import type { Grid } from './grid.js'
 import { CIRCLET, FLOWER, GOBLET, PLUME, SANDS } from './grid.js'
@@ -62,6 +62,12 @@ export type KernelResult = {
     rowBlocks: number
     /** pairs (row × batched-slot piece) handed to the batched bound */
     queuedPairs: number
+    /** scalar bounds (blocks, circlet runs, flower groups) */
+    cuts: number
+    /** lane passes the row stage bounded its rows in */
+    rowPasses: number
+    /** lane passes the group stage bounded flower groups in */
+    groupPasses: number
   }
 }
 
@@ -87,8 +93,49 @@ export function resultOf(
       rows: solve.rows,
       rowBlocks: solve.rowBlocks,
       queuedPairs: solve.queuedPairs,
+      cuts: solve.cuts,
+      rowPasses: solve.rowPasses,
+      groupPasses: solve.groupPasses,
     },
   }
+}
+
+/** A solve's register files: everything sized by its program alone. */
+type Registers = {
+  lanes: Lanes
+  iv: Interval
+  ivl: Ivl
+  rowIvl: Ivl
+  groupIvl: Ivl
+}
+
+/**
+ * Register files of finished solves, by program shape: the slot count and the
+ * constants, since every other slot is written before it is read. A worker
+ * solves filter after filter of one graph, and allocating and filling five
+ * buffers of `slots * LANES` per filter is most of what a small filter costs.
+ */
+const SPARE = new Map<string, Registers[]>()
+/** Shapes kept at most: a worker's graphs, not every graph it ever met. */
+const SPARE_SHAPES = 8
+
+function shapeOf(p: Program): string {
+  const consts = p.consts.map(
+    (c) => `${c.slot}:${Object.is(c.value, -0) ? '-0' : c.value}`
+  )
+  return `${p.slots}|${consts.join(',')}`
+}
+
+function registersFor(p: Program, shape: string): Registers {
+  return (
+    SPARE.get(shape)?.pop() ?? {
+      lanes: new Lanes(p),
+      iv: makeInterval(p),
+      ivl: new Ivl(p),
+      rowIvl: new Ivl(p),
+      groupIvl: new Ivl(p),
+    }
+  )
 }
 
 /**
@@ -116,40 +163,71 @@ export class Solve {
   rows = 0
   rowBlocks = 0
   queuedPairs = 0
+  cuts = 0
+  rowPasses = 0
+  groupPasses = 0
 
   // per-block scratch, reused: walkItem is never reentrant
   private readonly pre2: Float64Array
   private readonly pre3: Float64Array
-  private readonly lo: Float64Array
-  private readonly hi: Float64Array
 
   /**
-   * Queued (circlet, flower) rows of `grid`, key sums flat: row `r` holds
-   * `nk` values at `r * nk`, and its four grid-local indices at `r * 4`. They
-   * always belong to `grid`: walking a block of another grid flushes them first.
+   * The grid the pending lanes and survivors belong to: walking a block of
+   * another grid flushes them first.
    */
   private grid: Grid | undefined
   /** circlet lanes filled and not yet bounded, and their (sands, goblet, piece) */
   private lane = 0
   private readonly laneItem = new Int32Array(LANES * 3)
   private readonly keptC = new Int32Array(LANES)
+  /**
+   * Queued (circlet, flower) rows, one lane each, with the batched slot's range
+   * already added: bounded `LANES` at a time, so a row's sums are written once,
+   * where the bound reads them. `rowItem` holds each lane's four grid-local
+   * indices.
+   */
+  readonly rowIvl: Ivl
+  /**
+   * Flower groups of surviving circlet pieces, one lane each: (piece, group)
+   * pairs bounded `LANES` at a time before their rows are queued. `groupItem`
+   * holds each lane's (sands, goblet, circlet, group).
+   */
+  readonly groupIvl: Ivl
+  private groupLane = 0
+  private readonly groupItem = new Int32Array(LANES * 4)
+  private readonly keptG = new Int32Array(LANES)
+  /** the group stage's own sums: it can run while the circlet stage holds `pre3` */
+  private readonly preG: Float64Array
+  private rowLane = 0
+  private readonly rowItem = new Int32Array(LANES * 4)
+  /** rows queued since the last evaluation, which runs every `FLUSH` of them */
+  private queued = 0
+  /**
+   * Rows that survived their bound, waiting to be evaluated: key sums flat at
+   * `r * nk`, indices at `r * 4`. Few rows survive, so their sums are summed
+   * again here rather than kept for every queued row.
+   */
   private pool = new Float64Array(0)
   private rowAt = new Int32Array(0)
-  private kept = new Int32Array(0)
-  private rowCount = 0
+  private survivors = 0
+
+  private readonly shape: string
 
   constructor(prep: Pick<Prepared, 'p' | 'base'>, topN: number) {
     this.p = prep.p
     this.base = prep.base
     this.nk = prep.p.keys.length
     this.topN = topN
-    this.lanes = new Lanes(prep.p)
-    this.iv = makeInterval(prep.p)
-    this.ivl = new Ivl(prep.p)
+    this.shape = shapeOf(prep.p)
+    const registers = registersFor(prep.p, this.shape)
+    this.lanes = registers.lanes
+    this.iv = registers.iv
+    this.ivl = registers.ivl
+    this.rowIvl = registers.rowIvl
+    this.groupIvl = registers.groupIvl
     this.pre2 = new Float64Array(this.nk)
     this.pre3 = new Float64Array(this.nk)
-    this.lo = new Float64Array(this.nk)
-    this.hi = new Float64Array(this.nk)
+    this.preG = new Float64Array(this.nk)
     this.reserve(FLUSH)
   }
 
@@ -158,6 +236,25 @@ export class Solve {
     if (value > this.floor) {
       this.floor = value
     }
+  }
+
+  /** Hand the register files on to the next solve of the same shape; this one is done. */
+  release(): void {
+    let spare = SPARE.get(this.shape)
+    if (spare === undefined) {
+      if (SPARE.size >= SPARE_SHAPES) {
+        SPARE.clear()
+      }
+      spare = []
+      SPARE.set(this.shape, spare)
+    }
+    spare.push({
+      lanes: this.lanes,
+      iv: this.iv,
+      ivl: this.ivl,
+      rowIvl: this.rowIvl,
+      groupIvl: this.groupIvl,
+    })
   }
 
   builds(): KernelBuild[] {
@@ -188,8 +285,9 @@ export class Solve {
     const goblet = g.cols[GOBLET]!
     const circlet = g.cols[CIRCLET]!
     const pre2 = this.pre2
-    const lo = this.lo
-    const hi = this.hi
+    // the scalar bound's key slots, written in place
+    const lo = this.iv.lo
+    const hi = this.iv.hi
 
     for (let k = 0; k < nk; k++) {
       pre2[k] = base[k]! + sands.rows[a * nk + k]! + goblet.rows[b * nk + k]!
@@ -197,7 +295,7 @@ export class Solve {
       hi[k] = pre2[k]! + g.free3.hi[k]!
     }
     this.blocks++
-    if (this.cut(lo, hi)) {
+    if (this.cut()) {
       return
     }
 
@@ -213,7 +311,7 @@ export class Solve {
           lo[k] = pre2[k]! + run.lo[k]! + g.free2.lo[k]!
           hi[k] = pre2[k]! + run.hi[k]! + g.free2.hi[k]!
         }
-        if (this.cut(lo, hi)) {
+        if (this.cut()) {
           continue
         }
       }
@@ -236,9 +334,10 @@ export class Solve {
   }
 
   /**
-   * Bound the filled circlet lanes, then walk the flower groups of every
-   * surviving piece. The lanes are read out before any row is queued, because
-   * queueing can flush and a flush reuses the lane registers.
+   * Bound the filled circlet lanes, then give every flower group of every
+   * surviving piece a group lane. The survivors are read out of the lanes
+   * first: filling group lanes can bound them, and that can flush, which bounds
+   * the circlet lanes again.
    */
   private boundCirclet(): void {
     const g = this.grid
@@ -268,9 +367,14 @@ export class Solve {
     const sands = g.cols[SANDS]!
     const goblet = g.cols[GOBLET]!
     const circlet = g.cols[CIRCLET]!
+    const groups = g.groups.length
+    const groupLoT = g.groupLoT
+    const groupHiT = g.groupHiT
     const pre3 = this.pre3
-    const lo = this.lo
-    const hi = this.hi
+    const groupLo = this.groupIvl.lo
+    const groupHi = this.groupIvl.hi
+    const free1Lo = g.free1.lo
+    const free1Hi = g.free1.hi
 
     // only a surviving piece's flower groups are walked, in lane order
     for (let x = 0; x < keep; x++) {
@@ -286,50 +390,145 @@ export class Solve {
           circlet.rows[c * nk + k]!
       }
 
-      // flower in groups of `GROUP`: one bound skips the rows of a whole run
-      for (const group of g.groups) {
+      // every flower group of the piece takes one group lane, filled key by
+      // key from the transposed group ranges; `boundGroups` bounds them 128 at
+      // a time and queues the rows of the groups that can win
+      for (let i = 0; i < groups; ) {
+        if (this.groupLane === LANES) {
+          this.boundGroups()
+        }
+        const j0 = this.groupLane
+        const run = Math.min(groups - i, LANES - j0)
+        for (let y = 0; y < run; y++) {
+          const at = (j0 + y) * 4
+          this.groupItem[at] = a
+          this.groupItem[at + 1] = b
+          this.groupItem[at + 2] = c
+          this.groupItem[at + 3] = i + y
+        }
         for (let k = 0; k < nk; k++) {
-          lo[k] = pre3[k]! + group.lo[k]! + g.free1.lo[k]!
-          hi[k] = pre3[k]! + group.hi[k]! + g.free1.hi[k]!
-        }
-        if (this.cut(lo, hi)) {
-          continue
-        }
-        // the rows of the run are queued as they are; the batched bound in
-        // `flush` decides which of them can win, 128 at a time
-        for (let d = group.first; d < group.first + group.len; d++) {
-          const row = this.rowCount
-          if ((row + 1) * nk > this.pool.length) {
-            this.reserve(Math.max(FLUSH, row * 2))
+          const pre = pre3[k]!
+          const freeLo = free1Lo[k]!
+          const freeHi = free1Hi[k]!
+          const from = k * groups + i
+          const to = k * LANES + j0
+          for (let y = 0; y < run; y++) {
+            groupLo[to + y] = pre + groupLoT[from + y]! + freeLo
+            groupHi[to + y] = pre + groupHiT[from + y]! + freeHi
           }
-          this.rowAt[row * 4] = a
-          this.rowAt[row * 4 + 1] = b
-          this.rowAt[row * 4 + 2] = c
-          this.rowAt[row * 4 + 3] = d
-          for (let k = 0; k < nk; k++) {
-            this.pool[row * nk + k] =
-              pre3[k]! + g.cols[FLOWER]!.rows[d * nk + k]!
-          }
-          this.rowCount++
-          this.queuedPairs += g.cols[PLUME]!.n
+        }
+        this.groupLane += run
+        i += run
+      }
+    }
+  }
+
+  /**
+   * Bound the filled group lanes and queue the rows of the groups that can win,
+   * one row lane per flower piece, filled key by key from the transposed flower
+   * column. A row's sums are summed the way the scalar stage summed them
+   * (`pre3`, then the flower piece), so the bounds are the same ones.
+   */
+  private boundGroups(): void {
+    const g = this.grid
+    const n = this.groupLane
+    this.groupLane = 0
+    if (!g || n === 0) {
+      return
+    }
+    const p = this.p
+    this.groupIvl.run(p)
+    this.groupPasses++
+    const kept = this.keptG
+    let keep = 0
+    for (let j = 0; j < n; j++) {
+      if (!hopelessLane(p, this.groupIvl, j, this.floor)) {
+        kept[keep++] = j
+      }
+    }
+
+    const nk = this.nk
+    const base = this.base
+    const sands = g.cols[SANDS]!.rows
+    const goblet = g.cols[GOBLET]!.rows
+    const circlet = g.cols[CIRCLET]!.rows
+    const flowerT = g.flowerT
+    const flowers = g.cols[FLOWER]!.n
+    const plumes = g.cols[PLUME]!.n
+    const pre = this.preG
+    const rowLo = this.rowIvl.lo
+    const rowHi = this.rowIvl.hi
+    const free1Lo = g.free1.lo
+    const free1Hi = g.free1.hi
+    let last = -1
+    for (let x = 0; x < keep; x++) {
+      const at = kept[x]! * 4
+      const a = this.groupItem[at]!
+      const b = this.groupItem[at + 1]!
+      const c = this.groupItem[at + 2]!
+      const group = g.groups[this.groupItem[at + 3]!]!
+      // a piece's groups sit in neighbouring lanes, so its sums are reused
+      const piece = (a * 65536 + b) * 65536 + c
+      if (piece !== last) {
+        last = piece
+        for (let k = 0; k < nk; k++) {
+          pre[k] =
+            base[k]! +
+            sands[a * nk + k]! +
+            goblet[b * nk + k]! +
+            circlet[c * nk + k]!
         }
       }
-      if (this.rowCount >= FLUSH) {
+      const end = group.first + group.len
+      for (let d = group.first; d < end; ) {
+        if (this.rowLane === LANES) {
+          this.boundRows()
+        }
+        const j0 = this.rowLane
+        const run = Math.min(end - d, LANES - j0)
+        for (let y = 0; y < run; y++) {
+          const to = (j0 + y) * 4
+          this.rowItem[to] = a
+          this.rowItem[to + 1] = b
+          this.rowItem[to + 2] = c
+          this.rowItem[to + 3] = d + y
+        }
+        for (let k = 0; k < nk; k++) {
+          const sum0 = pre[k]!
+          const freeLo = free1Lo[k]!
+          const freeHi = free1Hi[k]!
+          const from = k * flowers + d
+          const to = k * LANES + j0
+          for (let y = 0; y < run; y++) {
+            const sum = sum0 + flowerT[from + y]!
+            rowLo[to + y] = sum + freeLo
+            rowHi[to + y] = sum + freeHi
+          }
+        }
+        this.rowLane += run
+        d += run
+      }
+      this.queued += group.len
+      this.queuedPairs += group.len * plumes
+      if (this.queued >= FLUSH) {
         this.flush()
       }
     }
   }
 
-  /** Set the key slots to a block's ranges and say whether no build in it can win. */
-  private cut(lo: Float64Array, hi: Float64Array): boolean {
-    setKeyRange(this.p, this.iv, lo, hi)
+  /**
+   * Whether no build in a block can win, the block's per-key ranges already
+   * written to the key slots of `iv`.
+   */
+  private cut(): boolean {
+    this.cuts++
     bound(this.p, this.iv)
     return hopeless(this.p, this.iv, this.floor)
   }
 
-  /** Grow the row pool and the per-row index and survivor buffers. */
+  /** Grow the survivor buffers to hold `rows` rows. */
   private reserve(rows: number): void {
-    if (rows <= this.pool.length / Math.max(this.nk, 1)) {
+    if (rows * 4 <= this.rowAt.length) {
       return
     }
     const pool = new Float64Array(rows * this.nk)
@@ -338,55 +537,76 @@ export class Solve {
     const rowAt = new Int32Array(rows * 4)
     rowAt.set(this.rowAt)
     this.rowAt = rowAt
-    this.kept = new Int32Array(rows)
   }
 
   /**
-   * Bound the queued rows 128 at a time against the batched slot's range, then
-   * evaluate the survivors with their plume pieces filling the lanes.
+   * Bound the filled row lanes against the batched slot's range and keep the
+   * rows that can win, their key sums summed again the way they were queued
+   * (`pre3` then the flower piece), so their values match the queued ones.
+   */
+  private boundRows(): void {
+    const g = this.grid
+    const n = this.rowLane
+    this.rowLane = 0
+    if (!g || n === 0) {
+      return
+    }
+    const p = this.p
+    const floor = this.floor
+    this.rowIvl.run(p)
+    this.rowPasses++
+    const nk = this.nk
+    const base = this.base
+    const sands = g.cols[SANDS]!.rows
+    const goblet = g.cols[GOBLET]!.rows
+    const circlet = g.cols[CIRCLET]!.rows
+    const flower = g.cols[FLOWER]!.rows
+    for (let j = 0; j < n; j++) {
+      if (hopelessLane(p, this.rowIvl, j, floor)) {
+        continue
+      }
+      const r = this.survivors++
+      if (r * 4 + 4 > this.rowAt.length) {
+        this.reserve(Math.max(FLUSH, r * 2))
+      }
+      const a = this.rowItem[j * 4]!
+      const b = this.rowItem[j * 4 + 1]!
+      const c = this.rowItem[j * 4 + 2]!
+      const d = this.rowItem[j * 4 + 3]!
+      this.rowAt[r * 4] = a
+      this.rowAt[r * 4 + 1] = b
+      this.rowAt[r * 4 + 2] = c
+      this.rowAt[r * 4 + 3] = d
+      for (let k = 0; k < nk; k++) {
+        const pre =
+          base[k]! +
+          sands[a * nk + k]! +
+          goblet[b * nk + k]! +
+          circlet[c * nk + k]!
+        this.pool[r * nk + k] = pre + flower[d * nk + k]!
+      }
+    }
+  }
+
+  /**
+   * Bound what is pending (circlet lanes, then row lanes) and evaluate the
+   * surviving rows with their plume pieces filling the lanes.
    */
   flush(): void {
     // the pending circlet lanes come first: the rows they queue join this flush
     this.boundCirclet()
+    this.boundGroups()
+    this.boundRows()
     const g = this.grid
-    if (!g || this.rowCount === 0) {
-      this.rowCount = 0
-      return
+    if (g && this.survivors > 0) {
+      this.evaluate(g, this.survivors)
     }
-
-    const p = this.p
-    const nk = this.nk
-    const floor = this.floor
-    const kept = this.kept
-    const lo = this.ivl.lo
-    const hi = this.ivl.hi
-    let keep = 0
-
-    // lane `j` holds row `first + j`'s range for the keys, plume free
-    for (let first = 0; first < this.rowCount; first += LANES) {
-      const n = Math.min(LANES, this.rowCount - first)
-      for (let j = 0; j < n; j++) {
-        const at = (first + j) * nk
-        for (let k = 0; k < nk; k++) {
-          const sum = this.pool[at + k]!
-          lo[k * LANES + j] = sum + g.free1.lo[k]!
-          hi[k * LANES + j] = sum + g.free1.hi[k]!
-        }
-      }
-      this.ivl.run(p)
-      for (let j = 0; j < n; j++) {
-        if (!hopelessLane(p, this.ivl, j, floor)) {
-          kept[keep++] = first + j
-        }
-      }
-    }
-
-    this.evaluate(g, kept, keep)
-    this.rowCount = 0
+    this.survivors = 0
+    this.queued = 0
   }
 
   /** Fill the lanes from the surviving rows' plume pieces and score the batch. */
-  private evaluate(g: Grid, kept: Int32Array, keep: number): void {
+  private evaluate(g: Grid, count: number): void {
     const nk = this.nk
     const nLast = g.cols[PLUME]!.n
     const batch = g.batch
@@ -395,8 +615,7 @@ export class Solve {
     const laneLast = new Int32Array(LANES)
     let lane = 0
 
-    for (let r = 0; r < keep; r++) {
-      const row = kept[r]!
+    for (let row = 0; row < count; row++) {
       const at = row * nk
       let i = 0
       while (i < nLast) {

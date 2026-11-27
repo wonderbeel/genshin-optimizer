@@ -40,8 +40,12 @@ export type Column = {
 /** A per-key range over a set of slots. */
 export type KeyRange = { lo: Float64Array; hi: Float64Array }
 
-/** Flower pieces bounded together before their rows are queued. */
-export const GROUP = 16
+/**
+ * Flower pieces bounded together before their rows are queued. Smaller runs
+ * cost more scalar bounds, larger ones queue more rows: 8 beat 16 by 15-25% on
+ * every job tried (site Ineffa, bench Furina, Zibai, Ineffa); 4 and 32 lose.
+ */
+export const GROUP = 8
 
 /** Circlet pieces bounded together before their own bounds are paid. */
 export const CIRCLET_GROUP = 16
@@ -58,15 +62,23 @@ export type Grid = {
   cols: Column[]
   /** the last slot of `SLOT_ORDER`, key-major: `[k * n + i]` */
   batch: Float64Array
+  /** the flower slot, key-major like `batch`, for filling the row lanes */
+  flowerT: Float64Array
   /** per key, the range of the sum over the free slots of each bound stage */
   free3: KeyRange
   free2: KeyRange
   free1: KeyRange
   /** the flower slot in runs of `GROUP`, so a hopeless run costs one bound */
   groups: Group[]
+  /** the flower groups' ranges key-major, `[k * groups.length + i]`, for the group lanes */
+  groupLoT: Float64Array
+  groupHiT: Float64Array
   /** the circlet slot in runs of `CIRCLET_GROUP`, before its per-piece bounds */
   circletGroups: Group[]
   builds: number
+  /** work items (sands × goblet) in this grid, and its index in the job's numbering */
+  items: number
+  first: number
 }
 
 /**
@@ -117,14 +129,18 @@ export function prepareGrid(
     return { n: idx.length, rows, back }
   })
 
-  // the batched slot, key-major: one key's run of candidates is contiguous
-  const last = cols[PLUME]!
-  const batch = new Float64Array(nk * last.n)
-  for (let i = 0; i < last.n; i++) {
-    for (let k = 0; k < nk; k++) {
-      batch[k * last.n + i] = last.rows[i * nk + k]!
+  /** `col` key-major: one key's run of candidates is contiguous */
+  const transposed = (col: Column): Float64Array => {
+    const out = new Float64Array(nk * col.n)
+    for (let i = 0; i < col.n; i++) {
+      for (let k = 0; k < nk; k++) {
+        out[k * col.n + i] = col.rows[i * nk + k]!
+      }
     }
+    return out
   }
+  const batch = transposed(cols[PLUME]!)
+  const flowerT = transposed(cols[FLOWER]!)
 
   /**
    * The range of the *sum* over `slots`: each slot contributes its own min and
@@ -160,17 +176,31 @@ export function prepareGrid(
   }
 
   const groups = runsOf(cols[FLOWER]!, nk, GROUP)
+  const groupLoT = new Float64Array(nk * groups.length)
+  const groupHiT = new Float64Array(nk * groups.length)
+  groups.forEach((group, i) => {
+    for (let k = 0; k < nk; k++) {
+      groupLoT[k * groups.length + i] = group.lo[k]!
+      groupHiT[k * groups.length + i] = group.hi[k]!
+    }
+  })
   const circletGroups = runsOf(cols[CIRCLET]!, nk, CIRCLET_GROUP)
 
   const builds = cols.reduce((n, c) => n * c.n, 1)
   return {
     cols,
     batch,
+    flowerT,
     free3: range([CIRCLET, FLOWER, PLUME]),
     free2: range([FLOWER, PLUME]),
     free1: range([PLUME]),
     groups,
+    groupLoT,
+    groupHiT,
     circletGroups,
     builds,
+    // filled in by `prepareKernel`, which numbers the grids' items across a job
+    items: 0,
+    first: 0,
   }
 }
