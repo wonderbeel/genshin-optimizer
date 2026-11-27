@@ -18,7 +18,11 @@ import { ComputeWorker } from './ComputeWorker.js'
 
 const TOP_N = 4
 
-/** Deterministic stats per piece (sums can tie across slots); two sets, alternating. */
+/**
+ * Deterministic stats per piece; two sets, alternating. The hash is not
+ * additive in (slot, piece), so swapping pieces between slots does not give two
+ * builds the same sums, and the tests compare values without exact ties.
+ */
 function artsWith(perSlot: number): ArtifactsBySlot {
   return {
     base: { atk: 340, hp: 4780, critRate: 5 },
@@ -26,7 +30,7 @@ function artsWith(perSlot: number): ArtifactsBySlot {
       allArtifactSlotKeys.map((slot, s) => [
         slot,
         [...Array(perSlot).keys()].map((i) => {
-          const h = s * 1013 + i * 7919 + slot.length * 31
+          const h = ((s * 37 + i + 1) ** 3 + s * 1013) % 100003
           const stat = (scale: number, step: number) =>
             scale + ((h * step) % 1000) / 10 + ((h * (step + 3)) % 97) / 970
           return {
@@ -122,15 +126,22 @@ type Kept = Awaited<ReturnType<typeof run>>['builds']
 
 /**
  * The same values in the same order, and the same builds behind each value:
- * tied builds come out in the order each search met them.
+ * tied builds come out in the order each search met them. The kernel's builds
+ * are scored on the unpruned graph, the loop's on the graph `pruneAll` folded,
+ * so the two can differ in the last digit.
  */
 function expectSame(got: Kept, want: Kept) {
-  expect(got.map((b) => b.value)).toEqual(want.map((b) => b.value))
+  expect(got).toHaveLength(want.length)
+  got.forEach((b, i) => {
+    const w = want[i]!.value
+    expect(Math.abs(b.value - w)).toBeLessThanOrEqual(Math.abs(w) * 1e-12)
+  })
   const byValue = (builds: Kept) =>
     builds.map((b) =>
       builds
         .filter((o) => o.value === b.value)
-        .map((o) => o.ids)
+        // a build's ids come in slot order by piece count, which pruning changes
+        .map((o) => o.ids.split(',').sort().join(','))
         .sort()
     )
   expect(byValue(got)).toEqual(byValue(want))
@@ -168,7 +179,9 @@ describe('ComputeWorker with the kernel', () => {
   })
 
   it('starts from the threshold another worker reached', async () => {
-    const all = (await run(false, [everything])).builds
+    // the reference from the kernel too: a threshold is a value of the evaluator
+    // the workers score with
+    const all = (await run(true, [everything])).builds
     // the 2nd best value: only the builds at or above it may be kept
     const floor = all[1]!.value
     const got = await run(true, [everything], { floor })
@@ -195,7 +208,7 @@ describe('ComputeWorker with the kernel', () => {
   })
 
   it('takes in a threshold that arrives inside a filter', async () => {
-    const all = (await run(false, [everything], { perSlot: 8 })).builds
+    const all = (await run(true, [everything], { perSlot: 8 })).builds
     const lateFloor = all[1]!.value
     const got = await run(true, [everything], {
       perSlot: 8,

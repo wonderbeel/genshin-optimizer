@@ -75,17 +75,20 @@ export class ComputeWorker {
       oldMaxBuildCount = this.builds.length
 
     let nodes = this.nodes
-    ;({ nodes, arts: preArts } = pruneAll(
-      nodes,
-      min,
-      preArts,
-      this.topN,
-      {},
-      {
-        pruneArtRange: true,
-        pruneNodeRange: true,
-      }
-    ))
+    // the kernel's own bounds do this pruning block by block, for less than
+    // `pruneAll` costs per filter
+    if (!this.kernel || this.plotData)
+      ({ nodes, arts: preArts } = pruneAll(
+        nodes,
+        min,
+        preArts,
+        this.topN,
+        {},
+        {
+          pruneArtRange: true,
+          pruneNodeRange: true,
+        }
+      ))
     const arts = Object.values(preArts.values).sort(
       (a, b) => a.length - b.length
     )
