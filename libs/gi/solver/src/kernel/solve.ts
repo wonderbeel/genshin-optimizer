@@ -68,6 +68,8 @@ export type KernelResult = {
     rowPasses: number
     /** lane passes the group stage bounded flower groups in */
     groupPasses: number
+    /** the floor the seed climb reached, NaN without one */
+    seedFloor: number
   }
 }
 
@@ -96,6 +98,7 @@ export function resultOf(
       cuts: solve.cuts,
       rowPasses: solve.rowPasses,
       groupPasses: solve.groupPasses,
+      seedFloor: solve.seedFloor,
     },
   }
 }
@@ -166,6 +169,8 @@ export class Solve {
   cuts = 0
   rowPasses = 0
   groupPasses = 0
+  /** the floor the seed climb reached, NaN without one, for the logs */
+  seedFloor = Number.NaN
 
   // per-block scratch, reused: walkItem is never reentrant
   private readonly pre2: Float64Array

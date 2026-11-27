@@ -107,16 +107,40 @@ function runsOf(col: Column, nk: number, run: number): Group[] {
   return groups
 }
 
+/**
+ * `idx` best first by `score`, ties by index. The flower slot is walked in runs
+ * of `GROUP`, and a run of similar pieces has a tight range: its bound cuts more
+ * runs, and the best pieces come first, which raises the floor early.
+ */
+function byScore(
+  idx: readonly number[],
+  score: (i: number) => number
+): number[] {
+  const scored = idx.map((i) => ({ i, s: score(i) }))
+  scored.sort((a, b) => b.s - a.s || a.i - b.i)
+  return scored.map((x) => x.i)
+}
+
 /** Restrict `arts` to `grid`'s candidates and measure what the bounds need. */
 export function prepareGrid(
   p: Program,
   arts: ArtifactsBySlot,
-  grid: readonly (readonly number[])[]
+  grid: readonly (readonly number[])[],
+  flowerWeights?: Float64Array
 ): Grid {
   const nk = p.keys.length
   const cols = allArtifactSlotKeys.map((slotKey, s): Column => {
     const all = arts.values[slotKey]
-    const idx = grid[s]!
+    const idx =
+      s === FLOWER && flowerWeights !== undefined
+        ? byScore(grid[s]!, (i) => {
+            let score = 0
+            for (let k = 0; k < nk; k++) {
+              score += flowerWeights[k]! * (all[i]!.values[p.keys[k]!] ?? 0)
+            }
+            return score
+          })
+        : grid[s]!
     const rows = new Float64Array(idx.length * nk)
     const back = new Int32Array(idx.length)
     for (let i = 0; i < idx.length; i++) {

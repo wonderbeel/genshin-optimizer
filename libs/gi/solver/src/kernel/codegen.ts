@@ -92,19 +92,54 @@ function cached(name: string, params: string, body: string): unknown {
   return fn
 }
 
-/** Build the passes of `p`: the source of each, then one `Function` each. */
+/**
+ * Ops per generated function. V8 only optimizes a function fully while its
+ * bytecode stays under a size limit (`--max-optimized-bytecode-size`), and one
+ * function for a whole large graph went over it: on a 229-node graph the interval
+ * pass stopped at the mid tier and the solve took 4x longer (81 s against 18 s
+ * once split; 8 to 48 ops per chunk all measured the same).
+ */
+const OPS_PER_CHUNK = 24
+
+/**
+ * A pass as functions of at most `OPS_PER_CHUNK` ops each, called in order by a
+ * generated wrapper with one call site per chunk, so every call stays
+ * monomorphic.
+ */
+function chunked(name: string, params: string, ops: string[][]): unknown {
+  const parts: unknown[] = []
+  for (let i = 0; i < ops.length; i += OPS_PER_CHUNK) {
+    const body = ops
+      .slice(i, i + OPS_PER_CHUNK)
+      .flat()
+      .join('\n')
+    parts.push(cached(`${name}${parts.length}`, params, body))
+  }
+  if (parts.length === 1) {
+    return parts[0]
+  }
+  const names = parts.map((_, i) => `f${i}`)
+  const calls = names.map((f) => `  ${f}(${params})`).join('\n')
+  const factory = new Function(
+    ...names,
+    `"use strict";\nreturn function ${name}(${params}) {\n${calls}\n}`
+  )
+  return factory(...parts)
+}
+
+/** Build the passes of `p`: the source of each op, then the functions. */
 function generate(p: Program): Generated {
   return {
-    scalar: cached(
+    scalar: chunked(
       'scalarBound',
       'lo, hi',
-      scalarBody(p)
+      scalarOps(p)
     ) as Generated['scalar'],
-    lanes: cached('laneEval', 'v', lanesBody(p)) as Generated['lanes'],
-    intervals: cached(
+    lanes: chunked('laneEval', 'v', laneOps(p)) as Generated['lanes'],
+    intervals: chunked(
       'intervals',
       'lo, hi',
-      intervalsBody(p)
+      intervalOps(p)
     ) as Generated['intervals'],
   }
 }
@@ -127,23 +162,13 @@ function compile(name: string, params: string, body: string): unknown {
 }
 
 /** The scalar bound: one statement per op, over the whole interval. */
-function scalarBody(p: Program): string {
-  const lines: string[] = []
-  for (const op of p.ops) {
-    lines.push(`// ${describe(op)}`)
-    lines.push(...scalarStatements(op))
-  }
-  return lines.join('\n')
+function scalarOps(p: Program): string[][] {
+  return p.ops.map((op) => [`// ${describe(op)}`, ...scalarStatements(op)])
 }
 
 /** The lane evaluator: one lane loop per op over the value buffer. */
-function lanesBody(p: Program): string {
-  const lines: string[] = []
-  for (const op of p.ops) {
-    lines.push(`// ${describe(op)}`)
-    lines.push(...valueStatements(op))
-  }
-  return lines.join('\n')
+function laneOps(p: Program): string[][] {
+  return p.ops.map((op) => [`// ${describe(op)}`, ...valueStatements(op)])
 }
 
 /**
@@ -153,7 +178,7 @@ function lanesBody(p: Program): string {
  * only checks for NaN when it can make one (`add` of two infinities) or when it
  * reads a slot that may hold one; `mul` and `sum_frac` handle it in the op.
  */
-function intervalsBody(p: Program): string {
+function intervalOps(p: Program): string[][] {
   const maybeNaN = new Set<number>()
   for (let k = 0; k < p.keys.length; k++) {
     maybeNaN.add(k)
@@ -163,12 +188,10 @@ function intervalsBody(p: Program): string {
       maybeNaN.add(c.slot)
     }
   }
-  const lines: string[] = []
-  for (const op of p.ops) {
-    lines.push(`// ${describe(op)}`)
-    lines.push(...intervalStatements(op, maybeNaN))
-  }
-  return lines.join('\n')
+  return p.ops.map((op) => [
+    `// ${describe(op)}`,
+    ...intervalStatements(op, maybeNaN),
+  ])
 }
 
 /** Slots an op reads. */

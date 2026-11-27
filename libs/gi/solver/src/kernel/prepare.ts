@@ -3,11 +3,13 @@
  * climb to a starting floor, then walk every grid.
  */
 
+import { allArtifactSlotKeys } from '@genshin-optimizer/gi/consts'
 import type { OptNode } from '@genshin-optimizer/gi/wr'
 import { optimize } from '@genshin-optimizer/gi/wr'
 import type { ArtifactsBySlot } from '../common.js'
-
+import { Lanes } from './evaluate.js'
 import { CIRCLET, FLOWER, GOBLET, PLUME, prepareGrid, SANDS } from './grid.js'
+import { LANES } from './ops.js'
 import type { Program } from './program.js'
 import { compileProgram } from './program.js'
 import { seedBound } from './seed.js'
@@ -65,6 +67,79 @@ function programFor(
 }
 
 /**
+ * Flower weights by program: every filter of a solve shares its program, and the
+ * weights only order the flower slot, so the first filter's estimate serves the
+ * rest instead of each filter walking every artifact again.
+ */
+const WEIGHTS = new WeakMap<Program, Float64Array>()
+
+function weightsFor(
+  p: Program,
+  base: Float64Array,
+  arts: ArtifactsBySlot
+): Float64Array {
+  let weights = WEIGHTS.get(p)
+  if (weights === undefined) {
+    weights = flowerWeights(p, base, arts)
+    WEIGHTS.set(p, weights)
+  }
+  return weights
+}
+
+/**
+ * Per key, how much the objective rises with it around an average build: a
+ * forward difference over a tenth of the key's range in the flower slot, the
+ * way go-gpu's `slot4_weights` orders its grouped slot. It only orders the
+ * flower slot, so a poor estimate costs pruning, never correctness.
+ */
+function flowerWeights(
+  p: Program,
+  base: Float64Array,
+  arts: ArtifactsBySlot
+): Float64Array {
+  const nk = p.keys.length
+  const weights = new Float64Array(nk)
+  if (nk + 1 > LANES) {
+    return weights
+  }
+  const lanes = new Lanes(p)
+  const data = lanes.data
+  for (let k = 0; k < nk; k++) {
+    const key = p.keys[k]!
+    // the average build: base stats plus each slot's mean
+    let mean = base[k]!
+    for (const slot of allArtifactSlotKeys) {
+      const pieces = arts.values[slot]
+      let sum = 0
+      for (const piece of pieces) {
+        sum += piece.values[key] ?? 0
+      }
+      mean += pieces.length > 0 ? sum / pieces.length : 0
+    }
+    let lo = Number.POSITIVE_INFINITY
+    let hi = Number.NEGATIVE_INFINITY
+    for (const piece of arts.values.flower) {
+      const v = piece.values[key] ?? 0
+      lo = Math.min(lo, v)
+      hi = Math.max(hi, v)
+    }
+    const step = hi > lo ? (hi - lo) * 0.1 : 1e-9
+    // lane j < nk moves key j by its step; lane nk is the average build
+    for (let j = 0; j <= nk; j++) {
+      data[k * LANES + j] = mean + (j === k ? step : 0)
+    }
+    weights[k] = step
+  }
+  lanes.eval(p)
+  const objective = p.objective * LANES
+  for (let k = 0; k < nk; k++) {
+    const d = (data[objective + k]! - data[objective + nk]!) / weights[k]!
+    weights[k] = Number.isFinite(d) ? d : 0
+  }
+  return weights
+}
+
+/**
  * `input` compiled and measured: the program, the per-key base stats and every
  * grid prepared for the bounds.
  */
@@ -76,7 +151,8 @@ export function prepareKernel(input: KernelInput): Prepared {
     base[k] = input.arts.base[p.keys[k]!] ?? 0
   }
 
-  const grids = input.grids.map((g) => prepareGrid(p, input.arts, g))
+  const weights = weightsFor(p, base, input.arts)
+  const grids = input.grids.map((g) => prepareGrid(p, input.arts, g, weights))
   return {
     p,
     base,
@@ -99,6 +175,7 @@ function start(input: KernelInput) {
       ? undefined
       : seedBound(prep.p, prep.base, prep.grids, input.topN)
   if (seed !== undefined) {
+    solve.seedFloor = seed
     solve.raise(seed)
   }
   return { prep, solve, t0, tSeed, tWalk: performance.now() }
