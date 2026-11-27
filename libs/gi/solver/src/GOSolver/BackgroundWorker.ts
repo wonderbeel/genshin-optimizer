@@ -15,6 +15,15 @@ declare function postMessage(command: WorkerCommand | WorkerResult): void
 
 let splitWorker: SplitWorker, computeWorker: ComputeWorker
 
+/** Resolve on the next task, after the messages already queued for this worker. */
+const tasks = new MessageChannel()
+function nextTask(): Promise<void> {
+  return new Promise((resolve) => {
+    tasks.port1.onmessage = () => resolve()
+    tasks.port2.postMessage(undefined)
+  })
+}
+
 async function handleEvent(e: MessageEvent<WorkerCommand>): Promise<void> {
   const { data } = e,
     { command } = data
@@ -27,11 +36,12 @@ async function handleEvent(e: MessageEvent<WorkerCommand>): Promise<void> {
         postMessage({ command: 'iterate', filter })
         // Suspend here in case a `threshold` is sent over
         //
-        // Make sure to use task-based mechanisms such as `setTimeout` so that
-        // this function suspends until the next event loop. If we instead use
-        // microtask-based ones such as `Promise.resolved`, the suspension will
-        // not be long enough.
-        await new Promise((r) => setTimeout(r))
+        // Make sure to use task-based mechanisms so that this function suspends
+        // until the next event loop. If we instead use microtask-based ones such
+        // as `Promise.resolved`, the suspension will not be long enough.
+        // `setTimeout` is clamped to 4 ms once nested, which adds up to seconds
+        // when a split yields hundreds of filters.
+        await nextTask()
       }
       break
     case 'iterate':
