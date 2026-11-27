@@ -7,7 +7,9 @@ import { allArtifactSlotKeys } from '@genshin-optimizer/gi/consts'
 import type { OptNode } from '@genshin-optimizer/gi/wr'
 import { optimize } from '@genshin-optimizer/gi/wr'
 import type { ArtifactsBySlot } from '../common.js'
+import { bound, hopeless, makeInterval } from './bounds.js'
 import { Lanes } from './evaluate.js'
+import type { Grid } from './grid.js'
 import { CIRCLET, FLOWER, GOBLET, PLUME, prepareGrid, SANDS } from './grid.js'
 import { LANES } from './ops.js'
 import type { Program } from './program.js'
@@ -140,6 +142,39 @@ function flowerWeights(
 }
 
 /**
+ * `g`'s (sands, goblet) blocks best first: by the upper bound of the objective
+ * over each block, and blocks that cannot meet a constraint last. The floor only
+ * rises as good builds are evaluated, so walking the most promising blocks first
+ * lets every later block prune against a high floor: in input order, durin's
+ * search depended on where its best pieces happened to sit (18 s in one order,
+ * 3.7 s in another).
+ */
+function blockOrder(p: Program, base: Float64Array, g: Grid): Int32Array {
+  const nk = p.keys.length
+  const sands = g.cols[SANDS]!
+  const goblet = g.cols[GOBLET]!
+  const upper = new Float64Array(sands.n * goblet.n)
+  const iv = makeInterval(p)
+  for (let a = 0; a < sands.n; a++) {
+    for (let b = 0; b < goblet.n; b++) {
+      for (let k = 0; k < nk; k++) {
+        const pre =
+          base[k]! + sands.rows[a * nk + k]! + goblet.rows[b * nk + k]!
+        iv.lo[k] = pre + g.free3.lo[k]!
+        iv.hi[k] = pre + g.free3.hi[k]!
+      }
+      bound(p, iv)
+      upper[a * goblet.n + b] = hopeless(p, iv, Number.NEGATIVE_INFINITY)
+        ? Number.NEGATIVE_INFINITY
+        : iv.hi[p.objective]!
+    }
+  }
+  const order = Int32Array.from(upper, (_, i) => i)
+  order.sort((x, y) => upper[y]! - upper[x]! || x - y)
+  return order
+}
+
+/**
  * `input` compiled and measured: the program, the per-key base stats and every
  * grid prepared for the bounds.
  */
@@ -152,7 +187,11 @@ export function prepareKernel(input: KernelInput): Prepared {
   }
 
   const weights = weightsFor(p, base, input.arts)
-  const grids = input.grids.map((g) => prepareGrid(p, input.arts, g, weights))
+  const grids = input.grids.map((g) => {
+    const grid = prepareGrid(p, input.arts, g, weights)
+    grid.order = blockOrder(p, base, grid)
+    return grid
+  })
   return {
     p,
     base,
@@ -240,22 +279,20 @@ export async function solveKernelAsync(
   for (const g of prep.grids) {
     const block = g.cols[CIRCLET]!.n * g.cols[FLOWER]!.n * g.cols[PLUME]!.n
     const goblets = g.cols[GOBLET]!.n
-    for (let a = 0; a < g.cols[SANDS]!.n; a++) {
-      for (let b = 0; b < goblets; b++) {
-        solve.walkItem(g, a, b)
-        covered += block
-        if (++walked % CLOCK_EVERY !== 0) continue
-        if (performance.now() - last < hooks.interval) continue
-        hooks.progress?.({
-          covered,
-          evaluated: solve.evaluated,
-          top: solve.top,
-        })
-        if (hooks.pause) await hooks.pause()
-        const floor = hooks.floor?.()
-        if (floor !== undefined) solve.raise(floor)
-        last = performance.now()
-      }
+    for (const item of g.order) {
+      solve.walkItem(g, Math.floor(item / goblets), item % goblets)
+      covered += block
+      if (++walked % CLOCK_EVERY !== 0) continue
+      if (performance.now() - last < hooks.interval) continue
+      hooks.progress?.({
+        covered,
+        evaluated: solve.evaluated,
+        top: solve.top,
+      })
+      if (hooks.pause) await hooks.pause()
+      const floor = hooks.floor?.()
+      if (floor !== undefined) solve.raise(floor)
+      last = performance.now()
     }
   }
   solve.flush()

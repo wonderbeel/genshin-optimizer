@@ -268,12 +268,9 @@ export class Solve {
 
   /** Walk every item of one grid in order. */
   walkGrid(g: Grid): void {
-    const sands = g.cols[SANDS]!.n
     const goblets = g.cols[GOBLET]!.n
-    for (let a = 0; a < sands; a++) {
-      for (let b = 0; b < goblets; b++) {
-        this.walkItem(g, a, b)
-      }
+    for (const block of g.order) {
+      this.walkItem(g, Math.floor(block / goblets), block % goblets)
     }
   }
 

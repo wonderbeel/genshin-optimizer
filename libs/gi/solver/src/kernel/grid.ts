@@ -79,6 +79,11 @@ export type Grid = {
   /** work items (sands × goblet) in this grid, and its index in the job's numbering */
   items: number
   first: number
+  /**
+   * The grid's (sands, goblet) blocks in the order they are walked, as
+   * `sands * goblets + goblet`: best first (`prepareKernel`), identity until then
+   */
+  order: Int32Array
 }
 
 /**
@@ -226,5 +231,9 @@ export function prepareGrid(
     // filled in by `prepareKernel`, which numbers the grids' items across a job
     items: 0,
     first: 0,
+    order: Int32Array.from(
+      { length: cols[SANDS]!.n * cols[GOBLET]!.n },
+      (_, i) => i
+    ),
   }
 }
