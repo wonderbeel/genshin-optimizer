@@ -7,9 +7,10 @@
  * The row stage is where this pays: a search queues millions of
  * (circlet, flower, plume-range) blocks and bounds 128 of them per pass.
  *
- * Unlike `bound()` and `Lanes.eval()`, this pass is not generated (`codegen.ts`
- * explains why).
+ * `run` uses the generated form from `codegen.ts`; `runInterpreted` is the
+ * reference it is tested against.
  */
+import { generatedFor, kernelOptions } from './codegen.js'
 import { LANES, resFn } from './ops.js'
 import type { Program } from './program.js'
 
@@ -35,6 +36,19 @@ export class Ivl {
 
   /** Propagate every lane through the program; the key slots must be set first. */
   run(p: Program): void {
+    if (kernelOptions.interpreted) {
+      this.runInterpreted(p)
+      return
+    }
+    generatedFor(p).intervals(this.lo, this.hi)
+  }
+
+  /**
+   * The reference implementation: the same rules, walked op by op. Kept for the
+   * test that compares it with the generated pass, and for
+   * `kernelOptions.interpreted`.
+   */
+  runInterpreted(p: Program): void {
     const lo = this.lo
     const hi = this.hi
     for (const op of p.ops) {

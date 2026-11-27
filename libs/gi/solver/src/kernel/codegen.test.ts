@@ -26,6 +26,7 @@ import { describe, expect, test } from 'vitest'
 
 import { bound, boundInterpreted, makeInterval } from './bounds.js'
 import { evalInterpreted, Lanes } from './evaluate.js'
+import { Ivl } from './ivl.js'
 import { LANES } from './ops.js'
 import type { Program } from './program.js'
 import { compileProgram } from './program.js'
@@ -187,6 +188,35 @@ describe('generated passes', () => {
         got.eval(p)
         evalInterpreted(p, want.data)
         expect(differences(got.data, want.data, 'value')).toEqual([])
+      }
+    }
+  })
+
+  /**
+   * What it tests: `Ivl.run()` writes the same range to every slot and lane as
+   * the interpreted pass, with a different random range per lane, including NaN
+   * ends, the infinities and `-0` (the generated pass checks for NaN only where
+   * one can appear, so a missed case shows up here).
+   */
+  test('interval lanes match the interpreted pass', () => {
+    for (const p of programs) {
+      const random = randomFrom(0x51ed270b)
+      for (let trial = 0; trial < TRIALS / 5; trial++) {
+        const got = new Ivl(p)
+        const want = new Ivl(p)
+        for (let j = 0; j < LANES; j++) {
+          const keys = keyRanges(p, random)
+          for (let k = 0; k < p.keys.length; k++) {
+            for (const iv of [got, want]) {
+              iv.lo[k * LANES + j] = keys.lo[k]!
+              iv.hi[k * LANES + j] = keys.hi[k]!
+            }
+          }
+        }
+        got.run(p)
+        want.runInterpreted(p)
+        expect(differences(got.lo, want.lo, 'lo')).toEqual([])
+        expect(differences(got.hi, want.hi, 'hi')).toEqual([])
       }
     }
   })

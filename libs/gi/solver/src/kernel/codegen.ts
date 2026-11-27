@@ -17,8 +17,12 @@
  * a NaN operand into a NaN result where the interpreted pass keeps the other
  * operand. `codegen.test.ts` holds the two implementations to each other.
  *
- * `Ivl.run()` (`ivl.ts`) is not generated: its generated form saves ~25% per
- * pass, which a search makes too few of to pay for the JIT's compile of the body.
+ * `Ivl.run()` (`ivl.ts`) is generated too, with one loop per op: the
+ * interpreted pass walks every lane once for the op and once more to turn a NaN
+ * end into an unbounded range, and that second walk is only needed where a NaN
+ * can appear. The generated passes are cached by their source, so the program
+ * each filter lowers from the same graph reuses a `Function` the JIT has
+ * already optimized.
  */
 import { assertUnreachable } from '@genshin-optimizer/common/util'
 import { LANES, resFn } from './ops.js'
@@ -39,6 +43,8 @@ export type Generated = {
   scalar: (lo: Float64Array, hi: Float64Array) => void
   /** `Lanes.eval()` of `evaluate.ts`: a value per slot over `LANES` builds. */
   lanes: (v: Float64Array) => void
+  /** `Ivl.run()` of `ivl.ts`: a range per slot over `LANES` blocks. */
+  intervals: (lo: Float64Array, hi: Float64Array) => void
 }
 
 /** One generated pass set per program; `prepareKernel` compiles one per solve. */
@@ -73,11 +79,25 @@ export function generatedFor(p: Program): Generated {
   return generated
 }
 
+/** Passes already compiled in this worker, by their source. */
+const BY_SOURCE = new Map<string, unknown>()
+
+function cached(params: string, body: string): unknown {
+  const key = `${params}\n${body}`
+  let fn = BY_SOURCE.get(key)
+  if (fn === undefined) {
+    fn = compile(params, body)
+    BY_SOURCE.set(key, fn)
+  }
+  return fn
+}
+
 /** Build the passes of `p`: the source of each, then one `Function` each. */
 function generate(p: Program): Generated {
   return {
-    scalar: compile('lo, hi', scalarBody(p)) as Generated['scalar'],
-    lanes: compile('v', lanesBody(p)) as Generated['lanes'],
+    scalar: cached('lo, hi', scalarBody(p)) as Generated['scalar'],
+    lanes: cached('v', lanesBody(p)) as Generated['lanes'],
+    intervals: cached('lo, hi', intervalsBody(p)) as Generated['intervals'],
   }
 }
 
@@ -116,6 +136,177 @@ function lanesBody(p: Program): string {
     lines.push(...valueStatements(op))
   }
   return lines.join('\n')
+}
+
+/**
+ * The interval pass over `LANES` blocks: one lane loop per op. `maybeNaN` marks
+ * the slots whose range may hold a NaN end: the key slots, which the caller fills,
+ * and NaN constants. Every op's own output is never NaN once written, so an op
+ * only checks for NaN when it can make one (`add` of two infinities) or when it
+ * reads a slot that may hold one; `mul` and `sum_frac` handle it in the op.
+ */
+function intervalsBody(p: Program): string {
+  const maybeNaN = new Set<number>()
+  for (let k = 0; k < p.keys.length; k++) {
+    maybeNaN.add(k)
+  }
+  for (const c of p.consts) {
+    if (Number.isNaN(c.value)) {
+      maybeNaN.add(c.slot)
+    }
+  }
+  const lines: string[] = []
+  for (const op of p.ops) {
+    lines.push(`// ${describe(op)}`)
+    lines.push(...intervalStatements(op, maybeNaN))
+  }
+  return lines.join('\n')
+}
+
+/** Slots an op reads. */
+function inputs(op: Op): number[] {
+  switch (op.op) {
+    case 'copy':
+    case 'res':
+      return [op.a]
+    case 'fold':
+      return [...op.args]
+    case 'sum_frac':
+      return [op.x, op.c]
+    case 'select':
+      return [op.x, op.y, op.pass, op.fail]
+    case 'step':
+      return [op.x]
+  }
+}
+
+/** One op of the interval pass, at every lane. */
+function intervalStatements(op: Op, maybeNaN: ReadonlySet<number>): string[] {
+  const lo = (slot: number) => `lo[${slot * LANES} + j]`
+  const hi = (slot: number) => `hi[${slot * LANES} + j]`
+  const d = op.d * LANES
+  const reads = inputs(op).some((s) => maybeNaN.has(s))
+  /** store `l`/`h`, unbounded if either is NaN when `check` */
+  const store = (check: boolean) =>
+    check
+      ? [
+          'if (l !== l || h !== h) {',
+          `  lo[${d} + j] = ${ANY_LO}`,
+          `  hi[${d} + j] = ${ANY_HI}`,
+          '} else {',
+          `  lo[${d} + j] = l`,
+          `  hi[${d} + j] = h`,
+          '}',
+        ]
+      : [`lo[${d} + j] = l`, `hi[${d} + j] = h`]
+  const loop = (body: string[]) => [
+    'for (let j = 0; j < LANES; j++) {',
+    ...body.map(indent),
+    '}',
+  ]
+  switch (op.op) {
+    case 'copy': {
+      if (!reads) {
+        const a = op.a * LANES
+        return [
+          `lo.copyWithin(${d}, ${a}, ${a + LANES})`,
+          `hi.copyWithin(${d}, ${a}, ${a + LANES})`,
+        ]
+      }
+      return loop([
+        `const l = ${lo(op.a)}`,
+        `const h = ${hi(op.a)}`,
+        ...store(true),
+      ])
+    }
+    case 'fold': {
+      const args = op.args
+      switch (op.f) {
+        case 'add':
+          // the same left-to-right sum; two infinities can make a NaN here
+          return loop([
+            `const l = ${args.map(lo).join(' + ')}`,
+            `const h = ${args.map(hi).join(' + ')}`,
+            ...store(true),
+          ])
+        case 'mul': {
+          const [first, ...rest] = args
+          const body = [`let l = ${lo(first!)}`, `let h = ${hi(first!)}`]
+          for (const arg of rest) {
+            body.push(
+              '{',
+              `  const cl = ${lo(arg)}`,
+              `  const ch = ${hi(arg)}`,
+              '  const ll = l * cl',
+              '  const lh = l * ch',
+              '  const hl = h * cl',
+              '  const hh = h * ch',
+              '  if (ll !== ll || lh !== lh || hl !== hl || hh !== hh) {',
+              `    l = ${ANY_LO}`,
+              `    h = ${ANY_HI}`,
+              '  } else {',
+              '    l = Math.min(ll, lh, hl, hh)',
+              '    h = Math.max(ll, lh, hl, hh)',
+              '  }',
+              '}'
+            )
+          }
+          return loop([...body, ...store(false)])
+        }
+        case 'min':
+        case 'max': {
+          const pick = op.f === 'min' ? 'Math.min' : 'Math.max'
+          return loop([
+            `const l = ${pick}(${args.map(lo).join(', ')})`,
+            `const h = ${pick}(${args.map(hi).join(', ')})`,
+            ...store(reads),
+          ])
+        }
+      }
+      break
+    }
+    case 'sum_frac':
+      // x / (x + c) rises with x and falls with c while both are >= 0
+      return loop([
+        `const xl = ${lo(op.x)}`,
+        `const xh = ${hi(op.x)}`,
+        `const cl = ${lo(op.c)}`,
+        `const ch = ${hi(op.c)}`,
+        `let l = ${ANY_LO}`,
+        `let h = ${ANY_HI}`,
+        'if (xl >= 0 && cl >= 0 && xl + cl > 0) {',
+        '  l = xl / (xl + ch)',
+        '  h = xh / (xh + cl)',
+        '}',
+        ...store(true),
+      ])
+    case 'res':
+      // res is continuous and decreasing, so the ends swap
+      return loop([
+        `const l = res(${hi(op.a)})`,
+        `const h = res(${lo(op.a)})`,
+        ...store(reads),
+      ])
+    case 'select':
+      return loop([
+        `const always = ${lo(op.x)} >= ${hi(op.y)}`,
+        `const never = ${hi(op.x)} < ${lo(op.y)}`,
+        `const l = always ? ${lo(op.pass)} : never ? ${lo(op.fail)} : Math.min(${lo(op.pass)}, ${lo(op.fail)})`,
+        `const h = always ? ${hi(op.pass)} : never ? ${hi(op.fail)} : Math.max(${hi(op.pass)}, ${hi(op.fail)})`,
+        ...store(reads),
+      ])
+    case 'step': {
+      const nan = Number.isNaN(op.pass) || Number.isNaN(op.fail)
+      return loop([
+        `const always = ${lo(op.x)} >= ${num(op.y)}`,
+        `const never = ${hi(op.x)} < ${num(op.y)}`,
+        `const l = always ? ${num(op.pass)} : never ? ${num(op.fail)} : ${num(Math.min(op.pass, op.fail))}`,
+        `const h = always ? ${num(op.pass)} : never ? ${num(op.fail)} : ${num(Math.max(op.pass, op.fail))}`,
+        ...store(nan),
+      ])
+    }
+  }
+  throw new Error(`kernel: no interval statements for ${describe(op)}`)
 }
 
 /** The op in the lowered graph's terms, as the comment above its statements. */
