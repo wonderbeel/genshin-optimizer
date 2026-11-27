@@ -44,8 +44,8 @@ async function handleEvent(e: MessageEvent<WorkerCommand>): Promise<void> {
     }
     case 'finalize': {
       computeWorker.refresh(true)
-      const { builds, plotData } = computeWorker
-      postMessage({ resultType: 'finalize', builds, plotData })
+      const { builds, plotData, stats } = computeWorker
+      postMessage({ resultType: 'finalize', builds, plotData, stats })
       break
     }
     case 'count': {

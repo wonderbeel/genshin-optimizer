@@ -1,5 +1,10 @@
 import { optimize } from '@genshin-optimizer/gi/wr'
-import { countBuilds, pruneAll, pruneExclusion } from '../common.js'
+import {
+  countBuilds,
+  mergeBuilds,
+  pruneAll,
+  pruneExclusion,
+} from '../common.js'
 import { WorkerCoordinator } from '../coordinator.js'
 import type {
   Count,
@@ -9,6 +14,7 @@ import type {
   Setup,
   WorkerCommand,
   WorkerResult,
+  WorkerStats,
 } from '../type.js'
 
 /**
@@ -27,6 +33,8 @@ export type GOSolverOptions = {
    * `Infinity` reports once per filter)
    */
   kernelReportMs?: number
+  /** log one line per solve (options, counts, times, top values) to the console */
+  log?: boolean
 }
 
 export class GOSolver extends WorkerCoordinator<WorkerCommand, WorkerResult> {
@@ -44,13 +52,18 @@ export class GOSolver extends WorkerCoordinator<WorkerCommand, WorkerResult> {
   private topN: number
   private buildValues: { w: Worker; val: number }[]
   private finalizedResults: FinalizeResult[] = []
+  private options: GOSolverOptions
+  private numWorker: number
+  private created: number
 
   constructor(
     problem: OptProblemInput,
     status: GOSolver['status'],
     numWorker: number,
-    { kernel = false, kernelReportMs }: GOSolverOptions = {}
+    options: GOSolverOptions = {}
   ) {
+    const created = performance.now()
+    const { kernel = false, kernelReportMs } = options
     const workers = Array(numWorker)
       .fill(Number.NaN)
       .map(
@@ -97,12 +110,15 @@ export class GOSolver extends WorkerCoordinator<WorkerCommand, WorkerResult> {
       )
 
     this.notifiedBroadcast({ ...setup, kernel, kernelReportMs })
+    this.options = options
+    this.numWorker = numWorker
+    this.created = created
   }
 
   /**
    * The options set for this browser: `localStorage['go-solver-kernel'] = 'on'`
    * turns the kernel on, `localStorage['go-solver-kernel-report-ms']` sets its
-   * report interval.
+   * report interval and `localStorage['go-solver-log'] = 'on'` logs each solve.
    */
   static requestedOptions(): GOSolverOptions {
     try {
@@ -111,6 +127,7 @@ export class GOSolver extends WorkerCoordinator<WorkerCommand, WorkerResult> {
       return {
         kernel: storage?.getItem('go-solver-kernel') === 'on',
         ...(reportMs > 0 ? { kernelReportMs: reportMs } : {}),
+        log: storage?.getItem('go-solver-log') === 'on',
       }
     } catch {
       return {}
@@ -120,6 +137,7 @@ export class GOSolver extends WorkerCoordinator<WorkerCommand, WorkerResult> {
   async solve() {
     const { exclusion, maxIterateSize } = this
     this.finalizedResults = []
+    const started = performance.now()
 
     // Cleanup function from the BPS tracker
     const stopTracking = this.trackBuildsPerSecond()
@@ -128,7 +146,40 @@ export class GOSolver extends WorkerCoordinator<WorkerCommand, WorkerResult> {
     stopTracking()
     this.notifiedBroadcast({ command: 'finalize' })
     await this.execute([])
+    if (this.options.log) this.log(started)
     return this.finalizedResults
+  }
+
+  /** One JSON line for a bench to collect: what ran, how long, what it found. */
+  private log(started: number) {
+    const now = performance.now()
+    const stats = this.finalizedResults.map((r) => r.stats)
+    const sum = (key: keyof WorkerStats) =>
+      stats.reduce((n, s) => n + (s?.[key] ?? 0), 0)
+    const { tested, failed, skipped, total } = this.status
+    console.info(
+      `[GOSolver] ${JSON.stringify({
+        kernel: this.options.kernel === true,
+        kernelReportMs: this.options.kernelReportMs ?? 100,
+        workers: this.numWorker,
+        maxIterateSize: this.maxIterateSize,
+        topN: this.topN,
+        total,
+        tested,
+        failed,
+        skipped,
+        preprocessMs: Math.round(started - this.created),
+        solveMs: Math.round(now - started),
+        filters: sum('filters'),
+        kernelFilters: sum('kernelFilters'),
+        reports: sum('reports'),
+        busyMs: stats.map((s) => Math.round(s?.busyMs ?? 0)),
+        top: mergeBuilds(
+          this.finalizedResults.map((r) => r.builds),
+          this.topN
+        ).map((b) => b.value),
+      })}`
+    )
   }
 
   preprocess({

@@ -17,7 +17,7 @@ import {
 } from '../common.js'
 import type { KernelBuild } from '../kernel/index.js'
 import { solveKernelAsync } from '../kernel/index.js'
-import type { Interim, Setup } from '../type.js'
+import type { Interim, Setup, WorkerStats } from '../type.js'
 
 export class ComputeWorker {
   builds: SolverBuild[] = []
@@ -30,6 +30,7 @@ export class ComputeWorker {
   kernel: boolean
   /** with the kernel: ms between progress reports inside a filter */
   reportMs: number
+  stats: WorkerStats = { filters: 0, kernelFilters: 0, busyMs: 0, reports: 0 }
 
   arts: ArtifactsBySlot
   nodes: OptNode[]
@@ -67,6 +68,7 @@ export class ComputeWorker {
     if (newThreshold > this.threshold) this.threshold = newThreshold
   }
   async compute(filter: RequestFilter) {
+    const started = performance.now()
     const { min } = this
     let preArts = filterArts(this.arts, filter)
     const totalCount = countBuilds(preArts),
@@ -140,9 +142,12 @@ export class ComputeWorker {
       }
     }
 
-    if (this.kernel && !this.plotData)
+    if (this.kernel && !this.plotData) {
       await this.search(nodes, preArts, arts, compute, count)
-    else permute(arts.length - 1)
+      this.stats.kernelFilters++
+    } else permute(arts.length - 1)
+    this.stats.filters++
+    this.stats.busyMs += performance.now() - started
     this.interimReport(count, this.builds.length > oldMaxBuildCount)
   }
 
@@ -223,6 +228,7 @@ export class ComputeWorker {
               .sort((a, b) => b - a)
               .slice(0, topN)
             this.callback({ resultType: 'interim', buildValues, ...count })
+            this.stats.reports++
             count.tested = 0
             count.failed = 0
             count.skipped = 0

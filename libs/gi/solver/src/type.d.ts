@@ -76,6 +76,16 @@ export interface FinalizeResult {
   resultType: 'finalize'
   builds: SolverBuild[]
   plotData?: PlotData | undefined
+  stats?: WorkerStats
+}
+/** What one worker did in a solve, for `GOSolverOptions.log` */
+export interface WorkerStats {
+  filters: number
+  kernelFilters: number
+  /** time spent in `compute` */
+  busyMs: number
+  /** kernel progress reports sent from inside a filter */
+  reports: number
 }
 export interface Interim {
   resultType: 'interim'
