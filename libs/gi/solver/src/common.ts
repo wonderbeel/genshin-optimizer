@@ -552,14 +552,21 @@ export function filterArts(
   }
 }
 
+/**
+ * Best first; equal values by their artifact ids, so which of two tied builds is
+ * kept does not depend on which worker found it first.
+ */
+export function compareBuilds(a: SolverBuild, b: SolverBuild): number {
+  if (a.value !== b.value) return b.value - a.value
+  const x = [...a.artifactIds].sort().join()
+  const y = [...b.artifactIds].sort().join()
+  return x < y ? -1 : x > y ? 1 : 0
+}
 export function mergeBuilds(
   builds: SolverBuild[][],
   maxNum: number
 ): SolverBuild[] {
-  return builds
-    .flat()
-    .sort((a, b) => b.value - a.value)
-    .slice(0, maxNum)
+  return builds.flat().sort(compareBuilds).slice(0, maxNum)
 }
 export function mergePlot(plots: PlotData[]): PlotData {
   let scale = 0.01

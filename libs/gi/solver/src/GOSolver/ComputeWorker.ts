@@ -8,7 +8,13 @@ import type {
   RequestFilter,
   SolverBuild,
 } from '../common.js'
-import { countBuilds, filterArts, mergePlot, pruneAll } from '../common.js'
+import {
+  compareBuilds,
+  countBuilds,
+  filterArts,
+  mergePlot,
+  pruneAll,
+} from '../common.js'
 import type { KernelBuild } from '../kernel/index.js'
 import { solveKernelAsync } from '../kernel/index.js'
 import type { Interim, Setup } from '../type.js'
@@ -246,7 +252,7 @@ export class ComputeWorker {
       this.plotData = mergePlot([this.plotData!])
 
     if (this.builds.length >= 1000 || force) {
-      this.builds = this.builds.sort((a, b) => b.value - a.value).slice(0, topN)
+      this.builds = this.builds.sort(compareBuilds).slice(0, topN)
       this.buildValues = this.builds.map((x) => x.value)
       this.threshold = Math.max(
         this.threshold,
