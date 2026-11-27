@@ -86,6 +86,10 @@ export interface WorkerStats {
   busyMs: number
   /** kernel progress reports sent from inside a filter */
   reports: number
+  /** ms per stage of `compute`, summed over the filters */
+  times: Record<string, number>
+  /** kernel work counters, summed over the filters */
+  counts: Record<string, number>
 }
 export interface Interim {
   resultType: 'interim'

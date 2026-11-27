@@ -30,7 +30,17 @@ export class ComputeWorker {
   kernel: boolean
   /** with the kernel: ms between progress reports inside a filter */
   reportMs: number
-  stats: WorkerStats = { filters: 0, kernelFilters: 0, busyMs: 0, reports: 0 }
+  stats: WorkerStats = {
+    filters: 0,
+    kernelFilters: 0,
+    busyMs: 0,
+    reports: 0,
+    times: {},
+    counts: {},
+  }
+  private add(to: Record<string, number>, key: string, value: number) {
+    to[key] = (to[key] ?? 0) + value
+  }
 
   arts: ArtifactsBySlot
   nodes: OptNode[]
@@ -69,10 +79,17 @@ export class ComputeWorker {
   }
   async compute(filter: RequestFilter) {
     const started = performance.now()
+    let last = started
+    const lap = (key: string) => {
+      const now = performance.now()
+      this.add(this.stats.times, key, now - last)
+      last = now
+    }
     const { min } = this
     let preArts = filterArts(this.arts, filter)
     const totalCount = countBuilds(preArts),
       oldMaxBuildCount = this.builds.length
+    lap('filter')
 
     let nodes = this.nodes
     // the kernel's own bounds do this pruning block by block, for less than
@@ -89,6 +106,7 @@ export class ComputeWorker {
           pruneNodeRange: true,
         }
       ))
+    lap('prune')
     const arts = Object.values(preArts.values).sort(
       (a, b) => a.length - b.length
     )
@@ -98,6 +116,7 @@ export class ComputeWorker {
       (f) => f.path[1],
       arts.length
     )
+    lap('precompute')
 
     const buffer = Array<ArtifactBuildData>(arts.length)
     const count = {
@@ -148,7 +167,11 @@ export class ComputeWorker {
     if (this.kernel && !this.plotData) {
       await this.search(nodes, preArts, arts, compute, count)
       this.stats.kernelFilters++
-    } else permute(arts.length - 1)
+      lap('search')
+    } else {
+      permute(arts.length - 1)
+      lap('permute')
+    }
     this.stats.filters++
     this.stats.busyMs += performance.now() - started
     this.interimReport(count, this.builds.length > oldMaxBuildCount)
@@ -221,6 +244,7 @@ export class ComputeWorker {
         {
           interval: this.reportMs,
           progress: ({ covered, evaluated, top }) => {
+            const t0 = performance.now()
             add(evaluated, covered)
             // the builds of earlier filters and this one's so far: distinct
             // builds, so their N-th value is one N builds reach
@@ -235,21 +259,42 @@ export class ComputeWorker {
             count.tested = 0
             count.failed = 0
             count.skipped = 0
+            this.add(this.stats.times, 'kernel.report', performance.now() - t0)
           },
           // a message on a channel is a task like the worker's own messages, so
           // those queued before it run first; `setTimeout(0)` would too, but is
           // clamped to 4 ms once nested
-          pause: () =>
-            new Promise<void>((resolve) => {
-              channel.port1.onmessage = () => resolve()
+          pause: () => {
+            const t0 = performance.now()
+            return new Promise<void>((resolve) => {
+              channel.port1.onmessage = () => {
+                this.add(
+                  this.stats.times,
+                  'kernel.pause',
+                  performance.now() - t0
+                )
+                resolve()
+              }
               channel.port2.postMessage(undefined)
-            }),
+            })
+          },
           floor: () => this.threshold,
         }
       )
+      const t0 = performance.now()
       for (const build of rescore(result.builds))
         if (build.value >= this.threshold) this.builds.push(build)
       add(result.evaluated, result.buildsCount)
+      const { seedMs, walkMs, ...counts } = result.stages
+      const times = this.stats.times
+      this.add(times, 'kernel.prepare', result.ms - seedMs - walkMs)
+      this.add(times, 'kernel.seed', seedMs)
+      this.add(times, 'kernel.walk', walkMs)
+      this.add(times, 'kernel.rescore', performance.now() - t0)
+      for (const [key, n] of Object.entries(counts))
+        this.add(this.stats.counts, key, n)
+      this.add(this.stats.counts, 'evaluated', result.evaluated)
+      this.add(this.stats.counts, 'builds', result.buildsCount)
     } finally {
       channel.port1.close()
     }

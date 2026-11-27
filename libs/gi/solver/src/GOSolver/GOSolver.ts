@@ -14,7 +14,6 @@ import type {
   Setup,
   WorkerCommand,
   WorkerResult,
-  WorkerStats,
 } from '../type.js'
 
 /**
@@ -154,8 +153,15 @@ export class GOSolver extends WorkerCoordinator<WorkerCommand, WorkerResult> {
   private log(started: number) {
     const now = performance.now()
     const stats = this.finalizedResults.map((r) => r.stats)
-    const sum = (key: keyof WorkerStats) =>
+    const sum = (key: 'filters' | 'kernelFilters' | 'reports') =>
       stats.reduce((n, s) => n + (s?.[key] ?? 0), 0)
+    const merge = (parts: (Record<string, number> | undefined)[]) => {
+      const out: Record<string, number> = {}
+      for (const part of parts)
+        for (const [key, value] of Object.entries(part ?? {}))
+          out[key] = Math.round((out[key] ?? 0) + value)
+      return out
+    }
     const { tested, failed, skipped, total } = this.status
     console.info(
       `[GOSolver] ${JSON.stringify({
@@ -174,6 +180,8 @@ export class GOSolver extends WorkerCoordinator<WorkerCommand, WorkerResult> {
         kernelFilters: sum('kernelFilters'),
         reports: sum('reports'),
         busyMs: stats.map((s) => Math.round(s?.busyMs ?? 0)),
+        times: merge(stats.map((s) => s?.times)),
+        counts: merge(stats.map((s) => s?.counts)),
         top: mergeBuilds(
           this.finalizedResults.map((r) => r.builds),
           this.topN
