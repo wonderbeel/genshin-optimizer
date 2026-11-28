@@ -21,7 +21,9 @@
  */
 import type { Interval } from './bounds.js'
 import { bound, hopeless, makeInterval } from './bounds.js'
+import { intervalsFor, liveEnds } from './codegen.js'
 import { Lanes } from './evaluate.js'
+import type { Facts } from './facts.js'
 import type { Grid } from './grid.js'
 import { CIRCLET, FLOWER, GOBLET, PLUME, SANDS } from './grid.js'
 import { hopelessLane, Ivl } from './ivl.js'
@@ -41,6 +43,8 @@ export type Prepared = {
   grids: Grid[]
   /** builds the space holds */
   buildsCount: number
+  /** what holds in every block of the solve, for the interval passes */
+  facts?: Facts
 }
 
 export type KernelResult = {
@@ -217,9 +221,21 @@ export class Solve {
   private survivors = 0
 
   private readonly shape: string
+  /** the interval pass, generated for the solve's facts */
+  private readonly intervals: (lo: Float64Array, hi: Float64Array) => void
+  /**
+   * Per key, whether the pass reads its low end: the lanes leave the others
+   * unwritten. All keys without facts, where the generic pass reads every end.
+   */
+  private readonly keyLo: Uint8Array
 
-  constructor(prep: Pick<Prepared, 'p' | 'base'>, topN: number) {
+  constructor(prep: Pick<Prepared, 'p' | 'base' | 'facts'>, topN: number) {
     this.p = prep.p
+    this.intervals = intervalsFor(prep.p, prep.facts)
+    this.keyLo =
+      prep.facts === undefined
+        ? new Uint8Array(prep.p.keys.length).fill(1)
+        : liveEnds(prep.p, prep.facts).lo.slice(0, prep.p.keys.length)
     this.base = prep.base
     this.nk = prep.p.keys.length
     this.topN = topN
@@ -326,9 +342,12 @@ export class Solve {
         this.laneItem[j * 3 + 1] = b
         this.laneItem[j * 3 + 2] = c
         const at = c * nk
+        const keyLo = this.keyLo
         for (let k = 0; k < nk; k++) {
           const sum = pre2[k]! + circlet.rows[at + k]!
-          laneLo[k * LANES + j] = sum + g.free2.lo[k]!
+          if (keyLo[k]) {
+            laneLo[k * LANES + j] = sum + g.free2.lo[k]!
+          }
           laneHi[k * LANES + j] = sum + g.free2.hi[k]!
         }
       }
@@ -350,7 +369,7 @@ export class Solve {
     }
 
     const p = this.p
-    this.ivl.run(p)
+    this.ivl.run(p, this.intervals)
     this.rowBlocks++
     this.rows += count
     const kept = this.keptC
@@ -414,8 +433,12 @@ export class Solve {
           const freeHi = free1Hi[k]!
           const from = k * groups + i
           const to = k * LANES + j0
+          if (this.keyLo[k]) {
+            for (let y = 0; y < run; y++) {
+              groupLo[to + y] = pre + groupLoT[from + y]! + freeLo
+            }
+          }
           for (let y = 0; y < run; y++) {
-            groupLo[to + y] = pre + groupLoT[from + y]! + freeLo
             groupHi[to + y] = pre + groupHiT[from + y]! + freeHi
           }
         }
@@ -439,7 +462,7 @@ export class Solve {
       return
     }
     const p = this.p
-    this.groupIvl.run(p)
+    this.groupIvl.run(p, this.intervals)
     this.groupPasses++
     const kept = this.keptG
     let keep = 0
@@ -501,10 +524,16 @@ export class Solve {
           const freeHi = free1Hi[k]!
           const from = k * flowers + d
           const to = k * LANES + j0
-          for (let y = 0; y < run; y++) {
-            const sum = sum0 + flowerT[from + y]!
-            rowLo[to + y] = sum + freeLo
-            rowHi[to + y] = sum + freeHi
+          if (this.keyLo[k]) {
+            for (let y = 0; y < run; y++) {
+              const sum = sum0 + flowerT[from + y]!
+              rowLo[to + y] = sum + freeLo
+              rowHi[to + y] = sum + freeHi
+            }
+          } else {
+            for (let y = 0; y < run; y++) {
+              rowHi[to + y] = sum0 + flowerT[from + y]! + freeHi
+            }
           }
         }
         this.rowLane += run
@@ -555,7 +584,7 @@ export class Solve {
     }
     const p = this.p
     const floor = this.floor
-    this.rowIvl.run(p)
+    this.rowIvl.run(p, this.intervals)
     this.rowPasses++
     const nk = this.nk
     const base = this.base

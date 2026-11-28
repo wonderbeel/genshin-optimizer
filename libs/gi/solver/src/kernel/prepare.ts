@@ -9,6 +9,8 @@ import { optimize } from '@genshin-optimizer/gi/wr'
 import type { ArtifactsBySlot } from '../common.js'
 import { bound, hopeless, makeInterval } from './bounds.js'
 import { Lanes } from './evaluate.js'
+import type { Facts } from './facts.js'
+import { factsFor } from './facts.js'
 import type { Grid, PieceRows } from './grid.js'
 import {
   Arena,
@@ -122,6 +124,55 @@ function rowsFor(
 }
 
 /**
+ * The facts (`facts.ts`) of a solve by program and artifacts, over the box
+ * every block's key sums lie in: per key, the base plus each slot's least and
+ * greatest piece.
+ */
+const FACTS = new WeakMap<Program, WeakMap<ArtifactsBySlot, Facts>>()
+
+function factsOf(
+  p: Program,
+  base: Float64Array,
+  arts: ArtifactsBySlot,
+  table: PieceRows
+): Facts {
+  let byArts = FACTS.get(p)
+  if (byArts === undefined) {
+    byArts = new WeakMap()
+    FACTS.set(p, byArts)
+  }
+  let facts = byArts.get(arts)
+  if (facts === undefined) {
+    const nk = p.keys.length
+    const keyLo = Float64Array.from(base)
+    const keyHi = Float64Array.from(base)
+    const keyNonneg = Array.from(base, (x) => x >= 0)
+    for (const rows of table.rows) {
+      const lo = new Float64Array(nk).fill(Number.POSITIVE_INFINITY)
+      const hi = new Float64Array(nk).fill(Number.NEGATIVE_INFINITY)
+      for (let i = 0; i < rows.length; i += nk) {
+        for (let k = 0; k < nk; k++) {
+          const x = rows[i + k]!
+          lo[k] = Math.min(lo[k]!, x)
+          hi[k] = Math.max(hi[k]!, x)
+          if (!(x >= 0)) keyNonneg[k] = false
+        }
+      }
+      for (let k = 0; k < nk; k++) {
+        // a slot with no pieces leaves no block to bound
+        if (lo[k]! <= hi[k]!) {
+          keyLo[k] += lo[k]!
+          keyHi[k] += hi[k]!
+        }
+      }
+    }
+    facts = factsFor(p, keyLo, keyHi, keyNonneg)
+    byArts.set(arts, facts)
+  }
+  return facts
+}
+
+/**
  * Per key, how much the objective rises with it around an average build: a
  * forward difference over a tenth of the key's range in the flower slot, the
  * way go-gpu's `slot4_weights` orders its grouped slot. It only orders the
@@ -223,7 +274,12 @@ function intervalFor(p: Program) {
 }
 
 /** What every grid of a solve is prepared from. */
-type Shared = { p: Program; base: Float64Array; table: PieceRows }
+type Shared = {
+  p: Program
+  base: Float64Array
+  table: PieceRows
+  facts: Facts
+}
 
 function shared(input: KernelInput): Shared {
   const p = programFor(input.nodes, input.minimum)
@@ -231,7 +287,8 @@ function shared(input: KernelInput): Shared {
   for (let k = 0; k < p.keys.length; k++) {
     base[k] = input.arts.base[p.keys[k]!] ?? 0
   }
-  return { p, base, table: rowsFor(p, base, input.arts) }
+  const table = rowsFor(p, base, input.arts)
+  return { p, base, table, facts: factsOf(p, base, input.arts, table) }
 }
 
 function prepareOne(
@@ -258,6 +315,7 @@ export function prepareKernel(input: KernelInput): Prepared {
   return {
     p: s.p,
     base: s.base,
+    facts: s.facts,
     grids,
     buildsCount: grids.reduce((n, g) => n + g.builds, 0),
   }

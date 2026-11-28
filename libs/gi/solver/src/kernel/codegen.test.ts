@@ -25,7 +25,9 @@ import {
 import { describe, expect, test } from 'vitest'
 
 import { bound, boundInterpreted, makeInterval } from './bounds.js'
+import { intervalsFor, liveEnds } from './codegen.js'
 import { evalInterpreted, Lanes } from './evaluate.js'
+import { factsFor } from './facts.js'
 import { Ivl } from './ivl.js'
 import { LANES } from './ops.js'
 import type { Program } from './program.js'
@@ -217,6 +219,101 @@ describe('generated passes', () => {
         want.runInterpreted(p)
         expect(differences(got.lo, want.lo, 'lo')).toEqual([])
         expect(differences(got.hi, want.hi, 'hi')).toEqual([])
+      }
+    }
+  })
+  /**
+   * What it tests: the pass generated for a solve's facts (`facts.ts`) writes the
+   * same ends as the interpreted pass wherever the search can read them (the
+   * ends `liveEnds` keeps; it skips the rest), for blocks inside
+   * the solve's key box: one box of non-negative stats, where products and
+   * `sum_frac` take their short forms, and boxes with negative and infinite
+   * ends, where they must not.
+   */
+  test("interval lanes for a job's facts match the interpreted pass", () => {
+    const boxes = [
+      { lo: [0, 0, 0], hi: [2400, 50000, 300], nonneg: true },
+      { lo: [10, 100, 1], hi: [2400, 50000, 300], nonneg: true },
+      { lo: [-50, -400, -3], hi: [2400, 50000, 300], nonneg: false },
+      {
+        lo: [-50, 0, Number.NEGATIVE_INFINITY],
+        hi: [2400, 50000, 300],
+        nonneg: false,
+      },
+    ]
+    const atk = dynRead('atk')
+    const hp = dynRead('hp')
+    const crit = dynRead('critRate')
+    // products of two ranges, where the short form differs from the four
+    // products once an end is negative
+    // and a threshold that falls as its stat rises
+    const products = program(
+      [
+        frac(hp, atk) as OptNode,
+        sum(
+          threshold(crit, constant(20), constant(0), constant(5)),
+          crit
+        ) as OptNode,
+        prod(sum(atk, crit), hp, max(crit, constant(2))) as OptNode,
+      ],
+      [Number.NEGATIVE_INFINITY, 10, Number.NEGATIVE_INFINITY]
+    )
+    for (const p of [...programs, products]) {
+      for (const box of boxes) {
+        const random = randomFrom(0x7f4a7c15)
+        const nk = p.keys.length
+        const keyLo = Float64Array.from(
+          { length: nk },
+          (_, k) => box.lo[k % 3]!
+        )
+        const keyHi = Float64Array.from(
+          { length: nk },
+          (_, k) => box.hi[k % 3]!
+        )
+        const keyNonneg = Array.from(
+          { length: nk },
+          (_, k) => box.nonneg || box.lo[k % 3]! >= 0
+        )
+        const facts = factsFor(p, keyLo, keyHi, keyNonneg)
+        const pass = intervalsFor(p, facts)
+        const live = liveEnds(p, facts)
+        /** `ends` cleared where they are not live, so only live ends compare */
+        const keep = (ends: Float64Array, liveEnd: Uint8Array) => {
+          for (let s = 0; s < p.slots; s++) {
+            if (!liveEnd[s]) ends.fill(0, s * LANES, (s + 1) * LANES)
+          }
+          return ends
+        }
+        for (let trial = 0; trial < TRIALS / 5; trial++) {
+          const got = new Ivl(p)
+          const want = new Ivl(p)
+          for (let j = 0; j < LANES; j++) {
+            for (let k = 0; k < nk; k++) {
+              // a block's range: two points of the box, in order
+              const at = (x: number) =>
+                Number.isFinite(keyLo[k]!)
+                  ? keyLo[k]! + x * (keyHi[k]! - keyLo[k]!)
+                  : keyHi[k]! - x * 1e6
+              const [a, b] = [at(random()), at(random())].sort((x, y) => x - y)
+              // the box's own ends now and then
+              const l = random() < 0.1 ? keyLo[k]! : a!
+              const h = random() < 0.1 ? keyHi[k]! : b!
+              for (const iv of [got, want]) {
+                iv.lo[k * LANES + j] = l
+                iv.hi[k * LANES + j] = h
+              }
+            }
+          }
+          got.run(p, pass)
+          want.runInterpreted(p)
+          expect(
+            differences(keep(got.lo, live.lo), keep(want.lo, live.lo), 'lo')
+          ).toEqual([])
+          expect(
+            differences(keep(got.hi, live.hi), keep(want.hi, live.hi), 'hi')
+          ).toEqual([])
+          expect(live.hi[p.objective]).toBe(1)
+        }
       }
     }
   })

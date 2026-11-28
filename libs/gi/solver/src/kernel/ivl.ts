@@ -34,13 +34,16 @@ export class Ivl {
     }
   }
 
-  /** Propagate every lane through the program; the key slots must be set first. */
-  run(p: Program): void {
+  /**
+   * Propagate every lane through the program; the key slots must be set first.
+   * `pass` is a generated pass of `p` (`intervalsFor`), the generic one if left out.
+   */
+  run(p: Program, pass = generatedFor(p).intervals): void {
     if (kernelOptions.interpreted) {
       this.runInterpreted(p)
       return
     }
-    generatedFor(p).intervals(this.lo, this.hi)
+    pass(this.lo, this.hi)
   }
 
   /**
