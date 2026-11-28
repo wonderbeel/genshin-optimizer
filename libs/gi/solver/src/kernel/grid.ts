@@ -65,15 +65,22 @@ export type Grid = {
   cols: Column[]
   /** the last slot of `SLOT_ORDER`, key-major: `[k * n + i]` */
   batch: Float64Array
-  /** the flower slot, key-major like `batch`, for filling the row lanes */
-  flowerT: Float64Array
+  /**
+   * The flower slot, key-major like `batch`, with `free1` (the batched slot's
+   * range) already added to each end: a row lane's ends are its `pre3` plus these
+   */
+  flowerLoT: Float64Array
+  flowerHiT: Float64Array
   /** per key, the range of the sum over the free slots of each bound stage */
   free3: KeyRange
   free2: KeyRange
   free1: KeyRange
   /** the flower slot in runs of `GROUP`, so a hopeless run costs one bound */
   groups: Group[]
-  /** the flower groups' ranges key-major, `[k * groups.length + i]`, for the group lanes */
+  /**
+   * The flower groups' ranges key-major, `[k * groups.length + i]`, with `free1`
+   * added like the flower ends: a group lane's ends are its `pre3` plus these
+   */
   groupLoT: Float64Array
   groupHiT: Float64Array
   /** the circlet slot in runs of `CIRCLET_GROUP`, before its per-piece bounds */
@@ -252,7 +259,6 @@ export function gatherGrid(
     return out
   }
   const batch = transposed(cols[PLUME]!)
-  const flowerT = transposed(cols[FLOWER]!)
 
   /** per key, the min and max of one slot's pieces */
   const slotRange = (col: Column): KeyRange => {
@@ -294,13 +300,27 @@ export function gatherGrid(
     return { lo, hi }
   }
 
+  const free1 = range(1)
+  // the lane fills add a block's sums to these, one add per key and lane fewer
+  // than adding the plume range there; the sums round differently in the last
+  // bit, which the padded comparison of the bounds (`hopelessLane`) absorbs
+  const flowers = cols[FLOWER]!.n
+  const flowerLoT = transposed(cols[FLOWER]!)
+  const flowerHiT = arena.floats(nk * flowers)
+  for (let k = 0; k < nk; k++) {
+    for (let i = 0; i < flowers; i++) {
+      const at = k * flowers + i
+      flowerHiT[at] = flowerLoT[at]! + free1.hi[k]!
+      flowerLoT[at] = flowerLoT[at]! + free1.lo[k]!
+    }
+  }
   const groups = runsOf(cols[FLOWER]!, nk, GROUP, arena)
   const groupLoT = arena.floats(nk * groups.length)
   const groupHiT = arena.floats(nk * groups.length)
   groups.forEach((group, i) => {
     for (let k = 0; k < nk; k++) {
-      groupLoT[k * groups.length + i] = group.lo[k]!
-      groupHiT[k * groups.length + i] = group.hi[k]!
+      groupLoT[k * groups.length + i] = group.lo[k]! + free1.lo[k]!
+      groupHiT[k * groups.length + i] = group.hi[k]! + free1.hi[k]!
     }
   })
   const circletGroups = runsOf(cols[CIRCLET]!, nk, CIRCLET_GROUP, arena)
@@ -309,10 +329,11 @@ export function gatherGrid(
   return {
     cols,
     batch,
-    flowerT,
+    flowerLoT,
+    flowerHiT,
     free3: range(3),
     free2: range(2),
-    free1: range(1),
+    free1,
     groups,
     groupLoT,
     groupHiT,

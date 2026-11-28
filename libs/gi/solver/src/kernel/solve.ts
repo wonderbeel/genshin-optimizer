@@ -394,8 +394,6 @@ export class Solve {
     const pre3 = this.pre3
     const groupLo = this.groupIvl.lo
     const groupHi = this.groupIvl.hi
-    const free1Lo = g.free1.lo
-    const free1Hi = g.free1.hi
 
     // only a surviving piece's flower groups are walked, in lane order
     for (let x = 0; x < keep; x++) {
@@ -429,17 +427,15 @@ export class Solve {
         }
         for (let k = 0; k < nk; k++) {
           const pre = pre3[k]!
-          const freeLo = free1Lo[k]!
-          const freeHi = free1Hi[k]!
           const from = k * groups + i
           const to = k * LANES + j0
           if (this.keyLo[k]) {
             for (let y = 0; y < run; y++) {
-              groupLo[to + y] = pre + groupLoT[from + y]! + freeLo
+              groupLo[to + y] = pre + groupLoT[from + y]!
             }
           }
           for (let y = 0; y < run; y++) {
-            groupHi[to + y] = pre + groupHiT[from + y]! + freeHi
+            groupHi[to + y] = pre + groupHiT[from + y]!
           }
         }
         this.groupLane += run
@@ -477,14 +473,13 @@ export class Solve {
     const sands = g.cols[SANDS]!.rows
     const goblet = g.cols[GOBLET]!.rows
     const circlet = g.cols[CIRCLET]!.rows
-    const flowerT = g.flowerT
+    const flowerLoT = g.flowerLoT
+    const flowerHiT = g.flowerHiT
     const flowers = g.cols[FLOWER]!.n
     const plumes = g.cols[PLUME]!.n
     const pre = this.preG
     const rowLo = this.rowIvl.lo
     const rowHi = this.rowIvl.hi
-    const free1Lo = g.free1.lo
-    const free1Hi = g.free1.hi
     let last = -1
     for (let x = 0; x < keep; x++) {
       const at = kept[x]! * 4
@@ -520,20 +515,15 @@ export class Solve {
         }
         for (let k = 0; k < nk; k++) {
           const sum0 = pre[k]!
-          const freeLo = free1Lo[k]!
-          const freeHi = free1Hi[k]!
           const from = k * flowers + d
           const to = k * LANES + j0
           if (this.keyLo[k]) {
             for (let y = 0; y < run; y++) {
-              const sum = sum0 + flowerT[from + y]!
-              rowLo[to + y] = sum + freeLo
-              rowHi[to + y] = sum + freeHi
+              rowLo[to + y] = sum0 + flowerLoT[from + y]!
             }
-          } else {
-            for (let y = 0; y < run; y++) {
-              rowHi[to + y] = sum0 + flowerT[from + y]! + freeHi
-            }
+          }
+          for (let y = 0; y < run; y++) {
+            rowHi[to + y] = sum0 + flowerHiT[from + y]!
           }
         }
         this.rowLane += run
