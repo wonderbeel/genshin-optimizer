@@ -10,10 +10,7 @@ import {
   type ArtifactSlotKey,
   allArtifactSlotKeys,
 } from '@genshin-optimizer/gi/consts'
-import type {
-  ArtSetExclusion,
-  ArtSetExclusionKey,
-} from '@genshin-optimizer/gi/db'
+import type { ArtSetExclusion } from '@genshin-optimizer/gi/db'
 import type { ConstantNode, OptNode } from '@genshin-optimizer/gi/wr'
 import {
   allOperations,
@@ -708,22 +705,46 @@ export function* artSetPerm(
   }
 
   // Shapes are now calculated and merged, proceed to fill in the sets
+  //
+  // This runs once per filter it yields, which an exclusion that allows
+  // rainbows makes into millions, so the sets are numbered and each one's
+  // allowed piece counts are a bitmask (bit `c` set: `c` pieces allowed).
 
   const noFilter = { kind: 'exclude' as const, sets: new Set<ArtifactSetKey>() }
   const result: RequestFilter = objKeyMap(allArtifactSlotKeys, (_) => noFilter)
 
-  const counts = {
-    ...objMap(exclusion as Record<ArtSetExclusionKey, (2 | 4)[]>, (_) => 0),
-    ...objKeyMap([...artSets], () => 0),
+  const sets = [...artSets]
+  const required = sets.map((set) => ({
+    kind: 'required' as const,
+    sets: new Set([set]),
+  }))
+  /** per set, the bitmask of its allowed counts; -1 if the exclusion leaves it free */
+  const masks = sets.map((set) => {
+    const e = (exclusion as Record<string, (2 | 4)[]>)[set]
+    if (!e) return -1
+    let mask = 0
+    for (const c of exclusionToAllowed(e)) mask |= 1 << c
+    return mask
+  })
+  /** whether every count in `[from, from + length)` is allowed by `mask` */
+  const allAllowed = (mask: number, from: number, length: number) => {
+    const window = (1 << length) - 1
+    return ((mask >> from) & window) === window
   }
-  const allowedCounts = objMap(
-    exclusion as Record<ArtSetExclusionKey, (2 | 4)[]>,
-    exclusionToAllowed
-  )
+  /** whether no count in `[from, from + length)` is allowed by `mask` */
+  const noneAllowed = (mask: number, from: number, length: number) =>
+    ((mask >> from) & ((1 << length) - 1)) === 0
+  /** the smallest allowed count above `count` */
+  const nextAllowed = (mask: number, count: number) => {
+    let c = count + 1
+    while (c < 6 && !((mask >> c) & 1)) c++
+    return c
+  }
+  const counts = new Int8Array(sets.length)
+  const used = new Uint8Array(sets.length)
 
   function* check(shape: number[]) {
-    const used: Set<ArtifactSetKey> = new Set(),
-      rainbows: number[] = []
+    const rainbows: number[] = []
     let groupped: number[][] = []
     for (const i of shape) {
       groupped.push([])
@@ -739,86 +760,75 @@ export function* artSetPerm(
     function* check(i: number): IterableIterator<RequestFilter> {
       if (i === groupped.length) return yield* check_free(0)
 
-      for (const set of artSets) {
-        if (used.has(set)) continue
+      for (let s = 0; s < sets.length; s++) {
+        if (used[s]) continue
         const length = groupped[i].length,
-          allowedSet = allowedCounts[set as ArtSetExclusionKey]
+          mask = masks[s]
         let requiredRainbows = 0
 
-        if (allowedSet && !allowedSet.has(length)) {
+        if (mask >= 0 && !((mask >> length) & 1)) {
           // Look ahead and see if we have enough rainbows to fill to the next `allowedSet` if we use the current set
-          requiredRainbows =
-            (range(length + 1, 5).find((l) => allowedSet.has(l)) ?? 6) - length
+          requiredRainbows = nextAllowed(mask, length) - length
           if (requiredRainbows > usableRainbows) continue // Not enough rainbows. Next..
         }
 
-        used.add(set)
-        counts[set] = groupped[i].length
-        groupped[i].forEach(
-          (j) =>
-            (result[allArtifactSlotKeys[j]] = {
-              kind: 'required',
-              sets: new Set([set]),
-            })
-        )
+        used[s] = 1
+        counts[s] = length
+        for (const j of groupped[i])
+          result[allArtifactSlotKeys[j]] = required[s]
         usableRainbows -= requiredRainbows
 
         yield* check(i + 1)
 
         usableRainbows += requiredRainbows
-        counts[set] = 0
-        used.delete(set)
+        counts[s] = 0
+        used[s] = 0
       }
     }
     // We separate filling rainbow slots from groupped slots because it has an entirely
     // different set of rules regarding what can be filled and what states to be kept.
     function* check_free(i: number): IterableIterator<RequestFilter> {
       const remaining = rainbows.length - i,
-        isolated: ArtifactSetKey[] = [],
-        missing: ArtifactSetKey[] = [],
-        rejected: ArtifactSetKey[] = []
-      let required = 0
-      for (const set of artSets) {
-        const allowedSet = allowedCounts[set as ArtSetExclusionKey],
-          count = counts[set]
-        if (!allowedSet) continue
-        if (range(1, remaining).every((j) => !allowedSet.has(count + j)))
-          rejected.push(set)
-        else if (!allowedSet.has(count)) {
-          required += [...allowedSet].find((x) => x > count)! - count
-          missing.push(set)
-        } else if (range(0, remaining).some((j) => !allowedSet.has(count + j)))
-          isolated.push(set)
+        isolated: number[] = [],
+        missing: number[] = [],
+        rejected: number[] = []
+      let needed = 0
+      for (let s = 0; s < sets.length; s++) {
+        const mask = masks[s],
+          count = counts[s]
+        if (mask < 0) continue
+        if (noneAllowed(mask, count + 1, remaining)) rejected.push(s)
+        else if (!((mask >> count) & 1)) {
+          needed += nextAllowed(mask, count) - count
+          missing.push(s)
+        } else if (!allAllowed(mask, count, remaining + 1)) isolated.push(s)
       }
-      if (required > remaining) return
+      if (needed > remaining) return
       if (i === rainbows.length) {
         yield { ...result }
         return
       }
-      if (required === remaining) {
-        for (const set of missing) {
-          counts[set]++
-          result[allArtifactSlotKeys[rainbows[i]]] = {
-            kind: 'required',
-            sets: new Set([set]),
-          }
+      const slot = allArtifactSlotKeys[rainbows[i]]
+      if (needed === remaining) {
+        for (const s of missing) {
+          counts[s]++
+          result[slot] = required[s]
           yield* check_free(i + 1)
-          counts[set]--
+          counts[s]--
         }
         return
       }
-      for (const set of [...isolated, ...missing]) {
-        counts[set]++
-        result[allArtifactSlotKeys[rainbows[i]]] = {
-          kind: 'required',
-          sets: new Set([set]),
-        }
+      for (const s of [...isolated, ...missing]) {
+        counts[s]++
+        result[slot] = required[s]
         yield* check_free(i + 1)
-        counts[set]--
+        counts[s]--
       }
-      result[allArtifactSlotKeys[rainbows[i]]] = {
+      result[slot] = {
         kind: 'exclude',
-        sets: new Set([...missing, ...rejected, ...isolated]),
+        sets: new Set(
+          [...missing, ...rejected, ...isolated].map((s) => sets[s])
+        ),
       }
       yield* check_free(i + 1)
     }

@@ -28,13 +28,30 @@ function* allCombinations(
 }
 
 describe('common.ts', () => {
-  describe('artSetPerm should handle', () => {
-    const filter: ArtSetExclusion = {
+  const exclusions: Record<string, ArtSetExclusion> = {
+    'no rainbows': {
       Adventurer: [2, 4],
       ArchaicPetra: [4],
       Berserker: [2, 4],
       rainbow: [2, 4],
-    }
+    },
+    // every set at most one piece, but two that may also be a 4-piece: one
+    // permutation per assignment of sets to slots
+    'rainbows of single pieces': {
+      Adventurer: [2, 4],
+      ArchaicPetra: [2],
+      Berserker: [2, 4],
+      BloodstainedChivalry: [2],
+    },
+    'a 2-piece or rainbows': {
+      Adventurer: [4],
+      ArchaicPetra: [2, 4],
+      rainbow: [4],
+    },
+  }
+  describe.each(
+    Object.entries(exclusions)
+  )('artSetPerm should handle %s', (_, filter) => {
     const artSets: Set<ArtifactSetKey> = new Set([
       'Adventurer',
       'ArchaicPetra',
