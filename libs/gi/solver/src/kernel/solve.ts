@@ -72,6 +72,8 @@ export type KernelResult = {
     rowPasses: number
     /** lane passes the group stage bounded flower groups in */
     groupPasses: number
+    /** lane passes the plume stage bounded (row, plume group) pairs in */
+    plumePasses: number
     /** the floor the seed climb reached, NaN without one */
     seedFloor: number
   }
@@ -102,6 +104,7 @@ export function resultOf(
       cuts: solve.cuts,
       rowPasses: solve.rowPasses,
       groupPasses: solve.groupPasses,
+      plumePasses: solve.plumePasses,
       seedFloor: solve.seedFloor,
     },
   }
@@ -114,6 +117,7 @@ type Registers = {
   ivl: Ivl
   rowIvl: Ivl
   groupIvl: Ivl
+  plumeIvl: Ivl
 }
 
 /**
@@ -141,6 +145,7 @@ function registersFor(p: Program, shape: string): Registers {
       ivl: new Ivl(p),
       rowIvl: new Ivl(p),
       groupIvl: new Ivl(p),
+      plumeIvl: new Ivl(p),
     }
   )
 }
@@ -202,6 +207,20 @@ export class Solve {
    * holds each lane's (sands, goblet, circlet, group).
    */
   readonly groupIvl: Ivl
+  /**
+   * (surviving row, plume group) pairs, one lane each, bounded `LANES` at a time
+   * so only the plume groups that can win are evaluated. `plumeItem` holds each
+   * lane's (row, group).
+   */
+  readonly plumeIvl: Ivl
+  private plumeLane = 0
+  private readonly plumeItem = new Int32Array(LANES * 2)
+  /** plume group passes, for the logs */
+  plumePasses = 0
+  /** the evaluator's lanes filled and not yet scored, and each lane's (row, plume) */
+  private evalLane = 0
+  private readonly evalRow = new Int32Array(LANES)
+  private readonly evalLast = new Int32Array(LANES)
   private groupLane = 0
   private readonly groupItem = new Int32Array(LANES * 4)
   private readonly keptG = new Int32Array(LANES)
@@ -246,6 +265,7 @@ export class Solve {
     this.ivl = registers.ivl
     this.rowIvl = registers.rowIvl
     this.groupIvl = registers.groupIvl
+    this.plumeIvl = registers.plumeIvl
     this.pre2 = new Float64Array(this.nk)
     this.pre3 = new Float64Array(this.nk)
     this.preG = new Float64Array(this.nk)
@@ -275,6 +295,7 @@ export class Solve {
       ivl: this.ivl,
       rowIvl: this.rowIvl,
       groupIvl: this.groupIvl,
+      plumeIvl: this.plumeIvl,
     })
   }
 
@@ -626,44 +647,111 @@ export class Solve {
     this.queued = 0
   }
 
-  /** Fill the lanes from the surviving rows' plume pieces and score the batch. */
+  /**
+   * Evaluate the surviving rows with their plume pieces. With more than one
+   * plume group, each (row, plume group) pair is bounded first, and only the
+   * groups that can still reach the floor are evaluated.
+   */
   private evaluate(g: Grid, count: number): void {
+    const groups = g.plumeGroups
+    if (groups.length <= 1) {
+      for (let row = 0; row < count; row++) {
+        this.fillPlumes(g, row, 0, g.cols[PLUME]!.n)
+      }
+    } else {
+      const nk = this.nk
+      const n = groups.length
+      const plumeLo = this.plumeIvl.lo
+      const plumeHi = this.plumeIvl.hi
+      const keyLo = this.keyLo
+      for (let row = 0; row < count; row++) {
+        const at = row * nk
+        for (let q = 0; q < n; ) {
+          if (this.plumeLane === LANES) {
+            this.boundPlumes(g)
+          }
+          const j0 = this.plumeLane
+          const run = Math.min(n - q, LANES - j0)
+          for (let y = 0; y < run; y++) {
+            this.plumeItem[(j0 + y) * 2] = row
+            this.plumeItem[(j0 + y) * 2 + 1] = q + y
+          }
+          for (let k = 0; k < nk; k++) {
+            const sum = this.pool[at + k]!
+            const from = k * n + q
+            const to = k * LANES + j0
+            if (keyLo[k]) {
+              for (let y = 0; y < run; y++) {
+                plumeLo[to + y] = sum + g.plumeLoT[from + y]!
+              }
+            }
+            for (let y = 0; y < run; y++) {
+              plumeHi[to + y] = sum + g.plumeHiT[from + y]!
+            }
+          }
+          this.plumeLane += run
+          q += run
+        }
+      }
+      this.boundPlumes(g)
+    }
+    if (this.evalLane > 0) {
+      this.score(g, this.evalRow, this.evalLast, this.evalLane)
+      this.evalLane = 0
+    }
+  }
+
+  /** Bound the filled plume lanes and evaluate the plume groups that can win. */
+  private boundPlumes(g: Grid): void {
+    const n = this.plumeLane
+    this.plumeLane = 0
+    if (n === 0) {
+      return
+    }
+    const p = this.p
+    const floor = this.floor
+    this.plumeIvl.run(p, this.intervals)
+    this.plumePasses++
+    for (let j = 0; j < n; j++) {
+      if (hopelessLane(p, this.plumeIvl, j, floor)) {
+        continue
+      }
+      const group = g.plumeGroups[this.plumeItem[j * 2 + 1]!]!
+      this.fillPlumes(g, this.plumeItem[j * 2]!, group.first, group.len)
+    }
+  }
+
+  /** Fill evaluator lanes with row `row` and plume pieces `[first, first + len)`, scoring every full batch. */
+  private fillPlumes(g: Grid, row: number, first: number, len: number): void {
     const nk = this.nk
     const nLast = g.cols[PLUME]!.n
     const batch = g.batch
     const data = this.lanes.data
-    const laneRow = new Int32Array(LANES)
-    const laneLast = new Int32Array(LANES)
-    let lane = 0
-
-    for (let row = 0; row < count; row++) {
-      const at = row * nk
-      let i = 0
-      while (i < nLast) {
-        const run = Math.min(nLast - i, LANES - lane)
-        // one key's stretch of the transposed column is contiguous
-        for (let k = 0; k < nk; k++) {
-          const sum = this.pool[at + k]!
-          const col = k * nLast + i
-          const to = k * LANES + lane
-          for (let x = 0; x < run; x++) {
-            data[to + x] = sum + batch[col + x]!
-          }
-        }
+    const at = row * nk
+    const end = first + len
+    let i = first
+    while (i < end) {
+      const lane = this.evalLane
+      const run = Math.min(end - i, LANES - lane)
+      // one key's stretch of the transposed column is contiguous
+      for (let k = 0; k < nk; k++) {
+        const sum = this.pool[at + k]!
+        const col = k * nLast + i
+        const to = k * LANES + lane
         for (let x = 0; x < run; x++) {
-          laneRow[lane + x] = row
-          laneLast[lane + x] = i + x
-        }
-        lane += run
-        i += run
-        if (lane === LANES) {
-          this.score(g, laneRow, laneLast, lane)
-          lane = 0
+          data[to + x] = sum + batch[col + x]!
         }
       }
-    }
-    if (lane > 0) {
-      this.score(g, laneRow, laneLast, lane)
+      for (let x = 0; x < run; x++) {
+        this.evalRow[lane + x] = row
+        this.evalLast[lane + x] = i + x
+      }
+      this.evalLane += run
+      i += run
+      if (this.evalLane === LANES) {
+        this.score(g, this.evalRow, this.evalLast, LANES)
+        this.evalLane = 0
+      }
     }
   }
 

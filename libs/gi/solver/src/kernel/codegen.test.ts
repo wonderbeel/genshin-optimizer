@@ -223,9 +223,10 @@ describe('generated passes', () => {
     }
   })
   /**
-   * What it tests: the pass generated for a solve's facts (`facts.ts`) writes the
-   * same ends as the interpreted pass wherever the search can read them (the
-   * ends `liveEnds` keeps; it skips the rest), for blocks inside
+   * What it tests: the pass generated for a solve's facts (`facts.ts`) gives the
+   * search the same ends as the interpreted pass: the high end of the objective
+   * and of each constraint, all it reads (the pass keeps other values in locals
+   * and skips the ends `liveEnds` drops), for blocks inside
    * the solve's key box: one box of non-negative stats, where products and
    * `sum_frac` take their short forms, and boxes with negative and infinite
    * ends, where they must not.
@@ -277,13 +278,12 @@ describe('generated passes', () => {
         const facts = factsFor(p, keyLo, keyHi, keyNonneg)
         const pass = intervalsFor(p, facts)
         const live = liveEnds(p, facts)
-        /** `ends` cleared where they are not live, so only live ends compare */
-        const keep = (ends: Float64Array, liveEnd: Uint8Array) => {
-          for (let s = 0; s < p.slots; s++) {
-            if (!liveEnd[s]) ends.fill(0, s * LANES, (s + 1) * LANES)
-          }
-          return ends
-        }
+        const read = [p.objective, ...p.constraints.map((c) => c.slot)]
+        /** the high ends the search reads, lane by lane */
+        const searched = (hi: Float64Array) =>
+          Float64Array.from(
+            read.flatMap((s) => [...hi.subarray(s * LANES, (s + 1) * LANES)])
+          )
         for (let trial = 0; trial < TRIALS / 5; trial++) {
           const got = new Ivl(p)
           const want = new Ivl(p)
@@ -307,10 +307,7 @@ describe('generated passes', () => {
           got.run(p, pass)
           want.runInterpreted(p)
           expect(
-            differences(keep(got.lo, live.lo), keep(want.lo, live.lo), 'lo')
-          ).toEqual([])
-          expect(
-            differences(keep(got.hi, live.hi), keep(want.hi, live.hi), 'hi')
+            differences(searched(got.hi), searched(want.hi), 'hi')
           ).toEqual([])
           expect(live.hi[p.objective]).toBe(1)
         }

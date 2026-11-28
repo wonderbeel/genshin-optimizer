@@ -292,6 +292,49 @@ describe('kernel', () => {
   })
 
   /**
+   * What it tests: with more plume pieces than one plume group holds, each
+   * surviving row is bounded against the plume groups before evaluation, and the
+   * top N stays exact, with and without a constraint.
+   * How: 60 plume pieces, 4 in every other slot (15 360 builds), brute-forced.
+   */
+  test('bounds the plume slot in groups and stays exact', () => {
+    const arts = artsWith(4)
+    arts.values.plume = [...Array(60).keys()].map((i) => piece('plume', i, 1))
+    const nodes = optimize([objective() as OptNode], {}, () => false)
+    const minimum = [Number.NEGATIVE_INFINITY]
+    const got = solveKernel({
+      nodes,
+      minimum,
+      arts,
+      grids: wholeGrid(arts),
+      topN: TOP_N,
+    })
+    expect(got.buildsCount).toBe(4 ** 4 * 60)
+    expect(got.stages.plumePasses).toBeGreaterThan(0)
+    expectTopN(bruteForce(nodes, minimum, arts), got, arts)
+
+    const constrained = optimize(
+      [dynRead('critRate') as OptNode, objective() as OptNode],
+      {},
+      () => false
+    )
+    const limits = [22, Number.NEGATIVE_INFINITY]
+    const truth = bruteForce(constrained, limits, arts)
+    expect(truth.length).toBeGreaterThan(TOP_N)
+    expectTopN(
+      truth,
+      solveKernel({
+        nodes: constrained,
+        minimum: limits,
+        arts,
+        grids: wholeGrid(arts),
+        topN: TOP_N,
+      }),
+      arts
+    )
+  })
+
+  /**
    * What it tests: equal values rank by artifact indices ascending, so which of
    * two tied builds is kept when the top N ends inside a group of ties does not
    * depend on the order the search met them in.

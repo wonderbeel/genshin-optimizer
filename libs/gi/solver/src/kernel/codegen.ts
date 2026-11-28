@@ -104,19 +104,38 @@ function cached(name: string, params: string, body: string): unknown {
 const OPS_PER_CHUNK = 24
 
 /**
+ * Ops per lane loop of the fused interval pass (`fusedIntervals`). A loop keeps
+ * its ops' ends in locals, and past a handful of them V8 spills: on vesna, zibai
+ * and sandrone 8 measured fastest, 4 close, 12 slower, and 24 slower than one
+ * loop per op.
+ */
+const FUSED_OPS = 8
+
+/**
  * A pass as functions of at most `OPS_PER_CHUNK` ops each, called in order by a
  * generated wrapper with one call site per chunk, so every call stays
  * monomorphic.
  */
 function chunked(name: string, params: string, ops: string[][]): unknown {
-  const parts: unknown[] = []
+  const bodies: string[] = []
   for (let i = 0; i < ops.length; i += OPS_PER_CHUNK) {
-    const body = ops
-      .slice(i, i + OPS_PER_CHUNK)
-      .flat()
-      .join('\n')
-    parts.push(cached(`${name}${parts.length}`, params, body))
+    bodies.push(
+      ops
+        .slice(i, i + OPS_PER_CHUNK)
+        .flat()
+        .join('\n')
+    )
   }
+  return sequenced(name, params, bodies)
+}
+
+/** `bodies` as one function each, called in order by a generated wrapper. */
+function sequenced(
+  name: string,
+  params: string,
+  bodies: readonly string[]
+): unknown {
+  const parts = bodies.map((body, i) => cached(`${name}${i}`, params, body))
   if (parts.length === 1) {
     return parts[0]
   }
@@ -144,10 +163,10 @@ export function intervalsFor(
   if (facts === undefined) return generatedFor(p).intervals
   let fn = BY_FACTS.get(facts)
   if (fn === undefined) {
-    fn = chunked(
+    fn = sequenced(
       'intervals',
       'lo, hi',
-      intervalOps(p, facts)
+      fusedIntervals(p, facts)
     ) as Generated['intervals']
     BY_FACTS.set(facts, fn)
   }
@@ -207,29 +226,101 @@ function laneOps(p: Program): string[][] {
  * With `facts`, a slot proven finite holds no NaN, and an op on finite inputs
  * cannot make one.
  */
-function intervalOps(p: Program, facts?: Facts): string[][] {
+function intervalOps(p: Program): string[][] {
+  const maybeNaN = nanSlots(p)
+  return p.ops.map((op) => [
+    `// ${describe(op)}`,
+    ...intervalStatements(op, maybeNaN),
+  ])
+}
+
+/**
+ * The interval pass for a job's facts, fused: one lane loop per chunk of ops.
+ * Only the ends something reads are computed (`liveEnds`), ops nothing reads are
+ * left out, and an `endwise` op keeps its ends in locals, written to the
+ * register file only when a later chunk or the search reads them; one loop per
+ * op read every input from memory and wrote every output back. Other ops run
+ * as in the generic pass, once their inputs are in the file.
+ */
+function fusedIntervals(p: Program, facts: Facts): string[] {
   const maybeNaN = nanSlots(p, facts)
-  if (facts === undefined) {
-    return p.ops.map((op) => [
-      `// ${describe(op)}`,
-      ...intervalStatements(op, maybeNaN),
-    ])
-  }
-  // only the ends something reads are computed, and ops nothing reads are left out
   const live = liveEnds(p, facts)
-  const out: string[][] = []
-  for (const op of p.ops) {
-    const lo = live.lo[op.d] === 1
-    const hi = live.hi[op.d] === 1
-    if (!lo && !hi) {
-      continue
-    }
-    const statements = endwise(op, facts, maybeNaN)
-      ? endStatements(op, lo, hi)
-      : intervalStatements(op, maybeNaN, facts)
-    out.push([`// ${describe(op)}`, ...statements])
+  const ops = p.ops.filter((op) => live.lo[op.d] === 1 || live.hi[op.d] === 1)
+  const chunks: Op[][] = []
+  for (let i = 0; i < ops.length; i += FUSED_OPS) {
+    chunks.push(ops.slice(i, i + FUSED_OPS))
   }
-  return out
+  // the last chunk reading each slot; the search reads the objective and constraints
+  const lastRead = new Int32Array(p.slots).fill(-1)
+  chunks.forEach((chunk, c) => {
+    for (const op of chunk) {
+      for (const s of inputs(op)) {
+        lastRead[s] = c
+      }
+    }
+  })
+  lastRead[p.objective] = chunks.length
+  for (const c of p.constraints) {
+    lastRead[c.slot] = chunks.length
+  }
+
+  return chunks.map((chunk, c) => {
+    /** slots computed in this chunk: their ends' locals, and whether they are in the file */
+    const local = new Map<
+      number,
+      { lo?: string; hi?: string; stored: boolean }
+    >()
+    const lines: string[] = []
+    const read = (s: number, end: 'lo' | 'hi') =>
+      local.get(s)?.[end] ?? `${end}[${s * LANES} + j]`
+    const store = (s: number) => {
+      const held = local.get(s)
+      if (held === undefined || held.stored) {
+        return
+      }
+      if (held.lo !== undefined) {
+        lines.push(`lo[${s * LANES} + j] = ${held.lo}`)
+      }
+      if (held.hi !== undefined) {
+        lines.push(`hi[${s * LANES} + j] = ${held.hi}`)
+      }
+      held.stored = true
+    }
+    for (const op of chunk) {
+      lines.push(`// ${describe(op)}`)
+      if (!endwise(op, facts, maybeNaN)) {
+        for (const s of inputs(op)) {
+          store(s)
+        }
+        // its output is in the file only
+        local.delete(op.d)
+        lines.push(...intervalStatements(op, maybeNaN, facts, true))
+        continue
+      }
+      const ends = endExpressions(op, read)
+      lines.push(...ends.setup)
+      const held: { lo?: string; hi?: string; stored: boolean } = {
+        stored: false,
+      }
+      if (live.lo[op.d]) {
+        held.lo = `l${op.d}`
+        lines.push(`const l${op.d} = ${ends.lo}`)
+      }
+      if (live.hi[op.d]) {
+        held.hi = `h${op.d}`
+        lines.push(`const h${op.d} = ${ends.hi}`)
+      }
+      local.set(op.d, held)
+      if (lastRead[op.d] > c) {
+        store(op.d)
+      }
+    }
+    return [
+      'for (let j = 0; j < LANES; j++) {',
+      ...lines.map(indent),
+      '}',
+    ].join('\n')
+  })
 }
 
 /** The slots whose range may hold a NaN end before the pass runs (see `intervalOps`). */
@@ -354,62 +445,68 @@ export function liveEnds(
   return { lo, hi }
 }
 
-/** An `endwise` op, writing only the ends asked for. */
-function endStatements(op: Op, needLo: boolean, needHi: boolean): string[] {
-  const lo = (slot: number) => `lo[${slot * LANES} + j]`
-  const hi = (slot: number) => `hi[${slot * LANES} + j]`
-  const d = op.d
-  const lines: string[] = []
-  /** one statement per end asked for, in one lane loop */
-  const ends = (low: string, high: string) => {
-    if (needLo) lines.push(`${lo(d)} = ${low}`)
-    if (needHi) lines.push(`${hi(d)} = ${high}`)
-    return ['for (let j = 0; j < LANES; j++) {', ...lines.map(indent), '}']
-  }
+/**
+ * An `endwise` op's low and high end as expressions over `read`, and any
+ * statements they need first (a select's comparisons).
+ */
+function endExpressions(
+  op: Op,
+  read: (slot: number, end: 'lo' | 'hi') => string
+): { setup: string[]; lo: string; hi: string } {
+  const lo = (s: number) => read(s, 'lo')
+  const hi = (s: number) => read(s, 'hi')
   switch (op.op) {
-    case 'copy': {
-      const a = op.a * LANES
-      const out: string[] = []
-      if (needLo) out.push(`lo.copyWithin(${d * LANES}, ${a}, ${a + LANES})`)
-      if (needHi) out.push(`hi.copyWithin(${d * LANES}, ${a}, ${a + LANES})`)
-      return out
-    }
+    case 'copy':
+      return { setup: [], lo: lo(op.a), hi: hi(op.a) }
     case 'fold': {
       const args = op.args
       switch (op.f) {
         case 'add':
-          return ends(args.map(lo).join(' + '), args.map(hi).join(' + '))
+          return {
+            setup: [],
+            lo: args.map(lo).join(' + '),
+            hi: args.map(hi).join(' + '),
+          }
         case 'mul':
-          return ends(args.map(lo).join(' * '), args.map(hi).join(' * '))
+          return {
+            setup: [],
+            lo: args.map(lo).join(' * '),
+            hi: args.map(hi).join(' * '),
+          }
         case 'min':
         case 'max': {
           const pick = op.f === 'min' ? 'Math.min' : 'Math.max'
-          return ends(
-            `${pick}(${args.map(lo).join(', ')})`,
-            `${pick}(${args.map(hi).join(', ')})`
-          )
+          return {
+            setup: [],
+            lo: `${pick}(${args.map(lo).join(', ')})`,
+            hi: `${pick}(${args.map(hi).join(', ')})`,
+          }
         }
       }
       break
     }
     case 'res':
-      return ends(`res(${hi(op.a)})`, `res(${lo(op.a)})`)
+      // decreasing: the ends swap
+      return { setup: [], lo: `res(${hi(op.a)})`, hi: `res(${lo(op.a)})` }
     case 'sum_frac':
-      return ends(
-        `${lo(op.x)} / (${lo(op.x)} + ${hi(op.c)})`,
-        `${hi(op.x)} / (${hi(op.x)} + ${lo(op.c)})`
-      )
+      return {
+        setup: [],
+        lo: `${lo(op.x)} / (${lo(op.x)} + ${hi(op.c)})`,
+        hi: `${hi(op.x)} / (${hi(op.x)} + ${lo(op.c)})`,
+      }
     case 'select': {
-      const both = (pick: string, end: (slot: number) => string) =>
-        `always ? ${end(op.pass)} : never ? ${end(op.fail)} : ${pick}(${end(op.pass)}, ${end(op.fail)})`
-      ends(both('Math.min', lo), both('Math.max', hi))
-      return [
-        'for (let j = 0; j < LANES; j++) {',
-        indent(`const always = ${lo(op.x)} >= ${hi(op.y)}`),
-        indent(`const never = ${hi(op.x)} < ${lo(op.y)}`),
-        ...lines.map(indent),
-        '}',
-      ]
+      const always = `a${op.d}`
+      const never = `n${op.d}`
+      const both = (pick: string, end: (s: number) => string) =>
+        `${always} ? ${end(op.pass)} : ${never} ? ${end(op.fail)} : ${pick}(${end(op.pass)}, ${end(op.fail)})`
+      return {
+        setup: [
+          `const ${always} = ${lo(op.x)} >= ${hi(op.y)}`,
+          `const ${never} = ${hi(op.x)} < ${lo(op.y)}`,
+        ],
+        lo: both('Math.min', lo),
+        hi: both('Math.max', hi),
+      }
     }
     case 'step': {
       // a block that straddles the threshold takes the lesser value at its low
@@ -417,11 +514,11 @@ function endStatements(op: Op, needLo: boolean, needHi: boolean): string[] {
       const pick = (x: string) =>
         `${x} >= ${num(op.y)} ? ${num(op.pass)} : ${num(op.fail)}`
       return op.pass >= op.fail
-        ? ends(pick(lo(op.x)), pick(hi(op.x)))
-        : ends(pick(hi(op.x)), pick(lo(op.x)))
+        ? { setup: [], lo: pick(lo(op.x)), hi: pick(hi(op.x)) }
+        : { setup: [], lo: pick(hi(op.x)), hi: pick(lo(op.x)) }
     }
   }
-  throw new Error(`kernel: no end statements for ${describe(op)}`)
+  throw new Error(`kernel: no end expressions for ${describe(op)}`)
 }
 
 /** Slots an op reads. */
@@ -445,7 +542,8 @@ function inputs(op: Op): number[] {
 function intervalStatements(
   op: Op,
   maybeNaN: ReadonlySet<number>,
-  facts?: Facts
+  facts?: Facts,
+  fused = false
 ): string[] {
   const lo = (slot: number) => `lo[${slot * LANES} + j]`
   const hi = (slot: number) => `hi[${slot * LANES} + j]`
@@ -464,13 +562,20 @@ function intervalStatements(
           '}',
         ]
       : [`lo[${d} + j] = l`, `hi[${d} + j] = h`]
-  const loop = (body: string[]) => [
-    'for (let j = 0; j < LANES; j++) {',
-    ...body.map(indent),
-    '}',
-  ]
+  // inside a fused lane loop, an op is a block of its own
+  const loop = (body: string[]) =>
+    fused
+      ? ['{', ...body.map(indent), '}']
+      : ['for (let j = 0; j < LANES; j++) {', ...body.map(indent), '}']
   switch (op.op) {
     case 'copy': {
+      if (!reads && fused) {
+        return loop([
+          `const l = ${lo(op.a)}`,
+          `const h = ${hi(op.a)}`,
+          ...store(false),
+        ])
+      }
       if (!reads) {
         const a = op.a * LANES
         return [
