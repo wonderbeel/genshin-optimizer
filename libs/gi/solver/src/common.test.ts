@@ -13,8 +13,19 @@ import {
   sum,
   threshold,
 } from '@genshin-optimizer/gi/wr'
-import type { ArtifactBuildData, ArtifactsBySlot } from './common'
-import { artSetPerm, exclusionToAllowed, pruneAll } from './common'
+import type {
+  ArtifactBuildData,
+  ArtifactsBySlot,
+  RequestFilter,
+} from './common'
+import {
+  artSetPerm,
+  countBuilds,
+  exclusionToAllowed,
+  FilterIndex,
+  filterArts,
+  pruneAll,
+} from './common'
 
 function* allCombinations(
   sets: Record<ArtifactSlotKey, Iterable<ArtifactSetKey>>
@@ -162,5 +173,39 @@ describe('common.ts', () => {
       expect(Object.keys(z.arts.base).length).toEqual(2)
       testFormulasEqual({ nodes: [node], arts }, z)
     })
+  })
+})
+
+describe('FilterIndex', () => {
+  const sets = ['Adventurer', 'ArchaicPetra', 'Berserker'] as const
+  const arts: ArtifactsBySlot = {
+    base: {},
+    values: objKeyMap(allArtifactSlotKeys, (slot) =>
+      [...Array(7).keys()].map((i) => ({
+        id: `${slot}${i}`,
+        // one piece without a set
+        set: i === 6 ? undefined : sets[(i * 5) % 3],
+        values: {},
+      }))
+    ),
+  }
+  const index = new FilterIndex(arts)
+  const kinds: RequestFilter[ArtifactSlotKey][] = [
+    { kind: 'exclude', sets: new Set() },
+    { kind: 'exclude', sets: new Set(['Adventurer']) },
+    { kind: 'required', sets: new Set(['ArchaicPetra']) },
+    { kind: 'required', sets: new Set(['Berserker', 'Adventurer']) },
+    { kind: 'id', ids: new Set(['flower2', 'plume3', 'sands0', 'goblet6']) },
+  ]
+  test.each(
+    kinds.map((f, i) => [i, f] as const)
+  )('agrees with filterArts on filter %i', (_, f) => {
+    const filter = objKeyMap(allArtifactSlotKeys, () => f) as RequestFilter
+    const want = filterArts(arts, filter)
+    for (const slot of allArtifactSlotKeys)
+      expect(
+        index.indices(slot, f).map((i) => arts.values[slot][i].id)
+      ).toEqual(want.values[slot].map((a) => a.id))
+    expect(index.count(filter)).toBe(countBuilds(want))
   })
 })

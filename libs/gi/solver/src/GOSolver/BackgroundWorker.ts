@@ -1,11 +1,6 @@
 import { assertUnreachable } from '@genshin-optimizer/common/util'
 import type { RequestFilter } from '../common.js'
-import {
-  artSetPerm,
-  countBuilds,
-  filterArts,
-  filterFeasiblePerm,
-} from '../common.js'
+import { artSetPerm, FilterIndex, filterFeasiblePerm } from '../common.js'
 import type { WorkerCommand, WorkerResult } from '../type.js'
 import { BNBSplitWorker } from './BNBSplitWorker/index.js'
 import { ComputeWorker } from './ComputeWorker.js'
@@ -47,6 +42,9 @@ async function handleEvent(e: MessageEvent<WorkerCommand>): Promise<void> {
     case 'iterate':
       await computeWorker.compute(data.filter)
       break
+    case 'search':
+      await computeWorker.searchFilters(data.filters)
+      break
     case 'threshold': {
       splitWorker.setThreshold(data.threshold)
       computeWorker.setThreshold(data.threshold)
@@ -70,11 +68,35 @@ async function handleEvent(e: MessageEvent<WorkerCommand>): Promise<void> {
         ),
         arts
       )
+      const index = new FilterIndex(arts)
       let count = 0
-      for (const filter of perms) {
-        postMessage({ command: 'split', filter, maxIterateSize })
-        count += countBuilds(filterArts(arts, filter))
+      // With the kernel, the permutations small enough not to need a split go
+      // out in batches, one kernel solve each: an exclusion that allows
+      // rainbows yields hundreds of thousands of permutations of a few thousand
+      // builds, and as one filter each, the messages through the main thread
+      // and the per-filter setup took longer than the search. A batch is a
+      // quarter of `maxIterateSize`, so the last ones even out the workers.
+      const batchSize = maxIterateSize / 4
+      let batch: RequestFilter[] = []
+      let batchCount = 0
+      const flush = () => {
+        if (batch.length) postMessage({ command: 'search', filters: batch })
+        batch = []
+        batchCount = 0
       }
+      for (const filter of perms) {
+        const builds = index.count(filter)
+        count += builds
+        if (!computeWorker.kernel || builds > maxIterateSize) {
+          postMessage({ command: 'split', filter, maxIterateSize })
+          continue
+        }
+        if (!builds) continue
+        batch.push(filter)
+        batchCount += builds
+        if (batchCount >= batchSize) flush()
+      }
+      flush()
       postMessage({ resultType: 'count', count })
       break
     }

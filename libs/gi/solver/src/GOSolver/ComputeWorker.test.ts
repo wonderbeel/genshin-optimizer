@@ -79,13 +79,15 @@ type Options = {
   reportMs?: number
   /** a threshold that arrives with the first report, as another worker's would */
   lateFloor?: number
+  /** with the kernel: all filters in one `searchFilters`, as a `search` command */
+  batch?: boolean
 }
 
 /** Solve `filters` on one worker and return its top N, plus the counts it reported. */
 async function run(
   kernel: boolean,
   filters: RequestFilter[],
-  { minCrit, floor, perSlot = 4, reportMs, lateFloor }: Options = {}
+  { minCrit, floor, perSlot = 4, reportMs, lateFloor, batch }: Options = {}
 ) {
   const reports: Interim[] = []
   const setup: Setup = {
@@ -107,7 +109,8 @@ async function run(
       worker.setThreshold(lateFloor)
   })
   if (floor !== undefined) worker.setThreshold(floor)
-  for (const filter of filters) await worker.compute(filter)
+  if (batch) await worker.searchFilters(filters)
+  else for (const filter of filters) await worker.compute(filter)
   worker.refresh(true)
   const builds = worker.builds.map((b) => ({
     value: b.value,
@@ -167,6 +170,24 @@ describe('ComputeWorker with the kernel', () => {
       (await run(true, filters)).builds,
       (await run(false, filters)).builds
     )
+  })
+
+  it('keeps the same builds searching set permutations as one batch', async () => {
+    // one set per slot: 32 disjoint filters, together the whole space, as
+    // `artSetPerm` hands them out for a rainbow exclusion
+    const sets = ['GladiatorsFinale', 'NoblesseOblige'] as const
+    const filters = [...Array(32).keys()].map(
+      (n) =>
+        Object.fromEntries(
+          allArtifactSlotKeys.map((slot, s) => [
+            slot,
+            { kind: 'required', sets: new Set([sets[(n >> s) & 1]]) },
+          ])
+        ) as RequestFilter
+    )
+    const got = await run(true, filters, { batch: true, reportMs: 0 })
+    expect(got.seen).toBe(got.total)
+    expectSame(got.builds, (await run(false, filters)).builds)
   })
 
   it('enforces constraints the same way', async () => {

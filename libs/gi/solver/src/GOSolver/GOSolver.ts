@@ -71,7 +71,7 @@ export class GOSolver extends WorkerCoordinator<WorkerCommand, WorkerResult> {
             type: 'module',
           })
       )
-    super(workers, ['iterate', 'split', 'count'], (r, w) => {
+    super(workers, ['iterate', 'search', 'split', 'count'], (r, w) => {
       switch (r.resultType) {
         case 'interim':
           this.interim(r, w)

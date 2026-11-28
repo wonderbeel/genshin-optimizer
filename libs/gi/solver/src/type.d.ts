@@ -21,6 +21,7 @@ export type WorkerCommand =
   | Setup
   | Split
   | Iterate
+  | Search
   | Threshold
   | Finalize
   | Count
@@ -48,6 +49,11 @@ export interface Split {
 export interface Iterate {
   command: 'iterate'
   filter: RequestFilter
+}
+/** With the kernel: small filters searched together, as one kernel solve */
+export interface Search {
+  command: 'search'
+  filters: RequestFilter[]
 }
 export interface Threshold {
   command: 'threshold'

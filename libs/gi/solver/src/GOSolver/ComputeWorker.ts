@@ -11,6 +11,7 @@ import type {
 import {
   compareBuilds,
   countBuilds,
+  FilterIndex,
   filterArts,
   mergePlot,
   pruneAll,
@@ -44,6 +45,10 @@ export class ComputeWorker {
 
   arts: ArtifactsBySlot
   nodes: OptNode[]
+  /** with the kernel: `arts` by set, for the filters' grids */
+  private index: FilterIndex | undefined
+  /** with the kernel: `nodes` over all of `arts`, to score the kernel's builds */
+  private rescorer: ((b: ArtifactBuildData[]) => number[]) | undefined
 
   callback: (interim: Interim) => void
 
@@ -78,6 +83,7 @@ export class ComputeWorker {
     if (newThreshold > this.threshold) this.threshold = newThreshold
   }
   async compute(filter: RequestFilter) {
+    if (this.kernel && !this.plotData) return this.searchFilters([filter])
     const started = performance.now()
     let last = started
     const lap = (key: string) => {
@@ -92,20 +98,17 @@ export class ComputeWorker {
     lap('filter')
 
     let nodes = this.nodes
-    // the kernel's own bounds do this pruning block by block, for less than
-    // `pruneAll` costs per filter
-    if (!this.kernel || this.plotData)
-      ({ nodes, arts: preArts } = pruneAll(
-        nodes,
-        min,
-        preArts,
-        this.topN,
-        {},
-        {
-          pruneArtRange: true,
-          pruneNodeRange: true,
-        }
-      ))
+    ;({ nodes, arts: preArts } = pruneAll(
+      nodes,
+      min,
+      preArts,
+      this.topN,
+      {},
+      {
+        pruneArtRange: true,
+        pruneNodeRange: true,
+      }
+    ))
     lap('prune')
     const arts = Object.values(preArts.values).sort(
       (a, b) => a.length - b.length
@@ -164,47 +167,67 @@ export class ComputeWorker {
       }
     }
 
-    if (this.kernel && !this.plotData) {
-      await this.search(nodes, preArts, arts, compute, count)
-      this.stats.kernelFilters++
-      lap('search')
-    } else {
-      permute(arts.length - 1)
-      lap('permute')
-    }
+    permute(arts.length - 1)
+    lap('permute')
     this.stats.filters++
     this.stats.busyMs += performance.now() - started
     this.interimReport(count, this.builds.length > oldMaxBuildCount)
   }
 
   /**
-   * `permute`'s job for one filter, done by the kernel's bounded search: it skips
-   * every block of builds that cannot reach `threshold` or meet the constraints,
-   * and evaluates the rest. The kernel sums stats in its own slot order, so the
-   * builds it keeps are scored again by `compute`, which every other build of the
-   * solve is scored by.
+   * `compute`'s job for `filters`, done by the kernel's bounded search as one
+   * solve with a grid per filter, so the filters share the program, the floor
+   * and the reports. Without pruning per filter, the kernel's bounds do that.
+   */
+  async searchFilters(filters: readonly RequestFilter[]) {
+    const started = performance.now()
+    const index = (this.index ??= new FilterIndex(this.arts))
+    const grids = filters
+      .map((filter) =>
+        allArtifactSlotKeys.map((slot) => index.indices(slot, filter[slot]))
+      )
+      .filter((grid) => grid.every((pieces) => pieces.length))
+    const searching = performance.now()
+    this.add(this.stats.times, 'filter', searching - started)
+
+    const oldMaxBuildCount = this.builds.length
+    const count = { tested: 0, failed: 0, skipped: 0 }
+    if (grids.length) await this.search(grids, count)
+    this.stats.filters += filters.length
+    this.stats.kernelFilters += filters.length
+    const now = performance.now()
+    this.add(this.stats.times, 'search', now - searching)
+    this.stats.busyMs += now - started
+    this.interimReport(count, this.builds.length > oldMaxBuildCount)
+  }
+
+  /**
+   * `permute`'s job for `grids` (per grid, per slot, indices into `arts`), done
+   * by the kernel's bounded search: it skips every block of builds that cannot
+   * reach `threshold` or meet the constraints, and evaluates the rest. The
+   * kernel sums stats in its own slot order, so the builds it keeps are scored
+   * again by `precompute`, which every other build of the solve is scored by.
    *
    * Every `reportMs` it reports its counts and the best values so far, then lets
    * the worker handle its messages, so a `threshold` from the other workers
-   * raises the floor of a filter already under way.
+   * raises the floor of a search already under way.
    */
   private async search(
-    nodes: OptNode[],
-    preArts: ArtifactsBySlot,
-    arts: ArtifactBuildData[][],
-    compute: (b: ArtifactBuildData[]) => number[],
+    grids: number[][][],
     count: { tested: number; failed: number; skipped: number }
   ) {
-    const { min, topN } = this
-    // `compute` reads the slots in `arts` order
-    const at = allArtifactSlotKeys.map((slot) =>
-      arts.indexOf(preArts.values[slot])
-    )
-    const buffer = Array<ArtifactBuildData>(arts.length)
+    const { min, topN, arts, nodes } = this
+    const compute = (this.rescorer ??= precompute(
+      nodes,
+      arts.base,
+      (f) => f.path[1],
+      allArtifactSlotKeys.length as number
+    ))
+    const buffer = Array<ArtifactBuildData>(allArtifactSlotKeys.length)
     const rescore = (builds: readonly KernelBuild[]): SolverBuild[] =>
       builds.flatMap(({ i }) => {
         allArtifactSlotKeys.forEach((slot, s) => {
-          buffer[at[s]] = preArts.values[slot][i[s]]
+          buffer[s] = arts.values[slot][i[s]]
         })
         const values = compute(buffer)
         if (!min.every((m, k) => m <= values[k])) return []
@@ -230,12 +253,8 @@ export class ComputeWorker {
         {
           nodes,
           minimum: [...min, Number.NEGATIVE_INFINITY],
-          arts: preArts,
-          grids: [
-            allArtifactSlotKeys.map((slot) =>
-              preArts.values[slot].map((_, i) => i)
-            ),
-          ],
+          arts,
+          grids,
           topN,
           floor: this.threshold,
           // once another filter has set a threshold, the climb rarely beats it
