@@ -9,12 +9,21 @@ import { optimize } from '@genshin-optimizer/gi/wr'
 import type { ArtifactsBySlot } from '../common.js'
 import { bound, hopeless, makeInterval } from './bounds.js'
 import { Lanes } from './evaluate.js'
-import type { Grid } from './grid.js'
-import { CIRCLET, FLOWER, GOBLET, PLUME, prepareGrid, SANDS } from './grid.js'
+import type { Grid, PieceRows } from './grid.js'
+import {
+  Arena,
+  CIRCLET,
+  FLOWER,
+  GOBLET,
+  gatherGrid,
+  PLUME,
+  pieceRows,
+  SANDS,
+} from './grid.js'
 import { LANES } from './ops.js'
 import type { Program } from './program.js'
 import { compileProgram } from './program.js'
-import { seedBound } from './seed.js'
+import { SEED_GRIDS, seedBound } from './seed.js'
 import type { KernelBuild, KernelResult, Prepared } from './solve.js'
 import { resultOf, Solve } from './solve.js'
 
@@ -89,6 +98,30 @@ function weightsFor(
 }
 
 /**
+ * The pieces' rows by program and artifacts: `ComputeWorker` passes the same
+ * artifacts with every filter, so the rows are read once per solve.
+ */
+const ROWS = new WeakMap<Program, WeakMap<ArtifactsBySlot, PieceRows>>()
+
+function rowsFor(
+  p: Program,
+  base: Float64Array,
+  arts: ArtifactsBySlot
+): PieceRows {
+  let byArts = ROWS.get(p)
+  if (byArts === undefined) {
+    byArts = new WeakMap()
+    ROWS.set(p, byArts)
+  }
+  let rows = byArts.get(arts)
+  if (rows === undefined) {
+    rows = pieceRows(p, arts, weightsFor(p, base, arts))
+    byArts.set(arts, rows)
+  }
+  return rows
+}
+
+/**
  * Per key, how much the objective rises with it around an average build: a
  * forward difference over a tenth of the key's range in the flower slot, the
  * way go-gpu's `slot4_weights` orders its grouped slot. It only orders the
@@ -149,12 +182,17 @@ function flowerWeights(
  * search depended on where its best pieces happened to sit (18 s in one order,
  * 3.7 s in another).
  */
-function blockOrder(p: Program, base: Float64Array, g: Grid): Int32Array {
+function blockOrder(
+  p: Program,
+  base: Float64Array,
+  g: Grid,
+  arena: Arena
+): Int32Array {
   const nk = p.keys.length
   const sands = g.cols[SANDS]!
   const goblet = g.cols[GOBLET]!
-  const upper = new Float64Array(sands.n * goblet.n)
-  const iv = makeInterval(p)
+  const upper = arena.floats(sands.n * goblet.n)
+  const iv = intervalFor(p)
   for (let a = 0; a < sands.n; a++) {
     for (let b = 0; b < goblet.n; b++) {
       for (let k = 0; k < nk; k++) {
@@ -169,9 +207,45 @@ function blockOrder(p: Program, base: Float64Array, g: Grid): Int32Array {
         : iv.hi[p.objective]!
     }
   }
-  const order = Int32Array.from(upper, (_, i) => i)
-  order.sort((x, y) => upper[y]! - upper[x]! || x - y)
-  return order
+  return g.order.sort((x, y) => upper[y]! - upper[x]! || x - y)
+}
+
+/** `blockOrder`'s interval, one per program: it is filled in full for each block. */
+const INTERVALS = new WeakMap<Program, ReturnType<typeof makeInterval>>()
+
+function intervalFor(p: Program) {
+  let iv = INTERVALS.get(p)
+  if (iv === undefined) {
+    iv = makeInterval(p)
+    INTERVALS.set(p, iv)
+  }
+  return iv
+}
+
+/** What every grid of a solve is prepared from. */
+type Shared = { p: Program; base: Float64Array; table: PieceRows }
+
+function shared(input: KernelInput): Shared {
+  const p = programFor(input.nodes, input.minimum)
+  const base = new Float64Array(p.keys.length)
+  for (let k = 0; k < p.keys.length; k++) {
+    base[k] = input.arts.base[p.keys[k]!] ?? 0
+  }
+  return { p, base, table: rowsFor(p, base, input.arts) }
+}
+
+function prepareOne(
+  s: Shared,
+  grid: KernelInput['grids'][number],
+  arena: Arena
+): Grid {
+  const g = gatherGrid(s.p, s.table, grid, arena)
+  g.order = blockOrder(s.p, s.base, g, arena)
+  return g
+}
+
+function buildsOf(grid: KernelInput['grids'][number]): number {
+  return grid.reduce((n, pieces) => n * pieces.length, 1)
 }
 
 /**
@@ -179,45 +253,55 @@ function blockOrder(p: Program, base: Float64Array, g: Grid): Int32Array {
  * grid prepared for the bounds.
  */
 export function prepareKernel(input: KernelInput): Prepared {
-  const p = programFor(input.nodes, input.minimum)
-
-  const base = new Float64Array(p.keys.length)
-  for (let k = 0; k < p.keys.length; k++) {
-    base[k] = input.arts.base[p.keys[k]!] ?? 0
-  }
-
-  const weights = weightsFor(p, base, input.arts)
-  const grids = input.grids.map((g) => {
-    const grid = prepareGrid(p, input.arts, g, weights)
-    grid.order = blockOrder(p, base, grid)
-    return grid
-  })
+  const s = shared(input)
+  const grids = input.grids.map((g) => prepareOne(s, g, new Arena()))
   return {
-    p,
-    base,
+    p: s.p,
+    base: s.base,
     grids,
     buildsCount: grids.reduce((n, g) => n + g.builds, 0),
   }
 }
 
-/** A solve's state once the problem is compiled and the floor is set. */
+/**
+ * A solve's state once the problem is compiled and the floor is set. The grids
+ * are prepared one at a time as the walk reaches them (`walk`): a solve can
+ * hold tens of thousands of small ones.
+ */
 function start(input: KernelInput) {
   const t0 = performance.now()
-  const prep = prepareKernel(input)
-  const solve = new Solve(prep, input.topN)
+  const s = shared(input)
+  const solve = new Solve(s, input.topN)
   if (input.floor !== undefined) {
     solve.raise(input.floor)
   }
   const tSeed = performance.now()
-  const seed =
-    input.seed === false
-      ? undefined
-      : seedBound(prep.p, prep.base, prep.grids, input.topN)
-  if (seed !== undefined) {
-    solve.seedFloor = seed
-    solve.raise(seed)
+  if (input.seed !== false) {
+    // the climb only looks at the largest grids
+    const largest = input.grids
+      .map((grid, i) => ({ i, builds: buildsOf(grid) }))
+      .sort((a, b) => b.builds - a.builds)
+      .slice(0, SEED_GRIDS)
+      .map(({ i }) => prepareOne(s, input.grids[i]!, new Arena()))
+    const seed = seedBound(s.p, s.base, largest, input.topN)
+    if (seed !== undefined) {
+      solve.seedFloor = seed
+      solve.raise(seed)
+    }
   }
-  return { prep, solve, t0, tSeed, tWalk: performance.now() }
+  const buildsCount = input.grids.reduce((n, g) => n + buildsOf(g), 0)
+  return { s, buildsCount, solve, t0, tSeed, tWalk: performance.now() }
+}
+
+/** Each grid of `input`, prepared in one arena that the next grid reuses. */
+function* walk(s: Shared, input: KernelInput, solve: Solve) {
+  const arena = new Arena()
+  for (const grid of input.grids) {
+    arena.reset()
+    yield prepareOne(s, grid, arena)
+    // the next grid overwrites this one's arrays: nothing of it may stay queued
+    solve.flush()
+  }
 }
 
 /**
@@ -226,12 +310,12 @@ function start(input: KernelInput) {
  * reach the floor.
  */
 export function solveKernel(input: KernelInput): KernelResult {
-  const { prep, solve, t0, tSeed, tWalk } = start(input)
-  for (const g of prep.grids) {
+  const { s, buildsCount, solve, t0, tSeed, tWalk } = start(input)
+  for (const g of walk(s, input, solve)) {
     solve.walkGrid(g)
   }
   solve.flush()
-  const result = resultOf(prep, solve, t0, tSeed, tWalk)
+  const result = resultOf({ buildsCount }, solve, t0, tSeed, tWalk)
   solve.release()
   return result
 }
@@ -272,11 +356,11 @@ export async function solveKernelAsync(
   input: KernelInput,
   hooks: KernelHooks
 ): Promise<KernelResult> {
-  const { prep, solve, t0, tSeed, tWalk } = start(input)
+  const { s, buildsCount, solve, t0, tSeed, tWalk } = start(input)
   let covered = 0
   let walked = 0
   let last = performance.now()
-  for (const g of prep.grids) {
+  for (const g of walk(s, input, solve)) {
     const block = g.cols[CIRCLET]!.n * g.cols[FLOWER]!.n * g.cols[PLUME]!.n
     const goblets = g.cols[GOBLET]!.n
     for (const item of g.order) {
@@ -296,7 +380,7 @@ export async function solveKernelAsync(
     }
   }
   solve.flush()
-  const result = resultOf(prep, solve, t0, tSeed, tWalk)
+  const result = resultOf({ buildsCount }, solve, t0, tSeed, tWalk)
   solve.release()
   return result
 }

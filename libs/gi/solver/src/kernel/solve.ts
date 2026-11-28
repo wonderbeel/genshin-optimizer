@@ -75,7 +75,7 @@ export type KernelResult = {
 
 /** Assemble a solve's result. */
 export function resultOf(
-  prep: Prepared,
+  prep: Pick<Prepared, 'buildsCount'>,
   solve: Solve,
   t0: number,
   tSeed: number,

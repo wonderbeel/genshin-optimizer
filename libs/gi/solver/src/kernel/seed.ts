@@ -12,7 +12,7 @@ import { LANES } from './ops.js'
 import type { Program } from './program.js'
 
 /** Grids the climb visits, largest first; more cost time, not much bound. */
-const SEED_GRIDS = 4
+export const SEED_GRIDS = 4
 const SEED_STARTS = 2
 const SEED_ROUNDS = 8
 /** per unit of constraint missed: below any feasible objective */

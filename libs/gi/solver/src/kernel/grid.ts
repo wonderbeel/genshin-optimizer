@@ -28,6 +28,9 @@ export const [SANDS, GOBLET, CIRCLET, FLOWER, PLUME] = SLOT_ORDER as [
   number,
 ]
 
+/** The slots left free below a (sands, goblet) block, in walk order. */
+const FREE = [CIRCLET, FLOWER, PLUME]
+
 /** One artifact slot restricted to a grid's candidates. */
 export type Column = {
   n: number
@@ -90,12 +93,12 @@ export type Grid = {
  * `col`'s pieces in runs of `run`: a run's range holds every one of its pieces,
  * so bounding the run once can skip all the per-piece bounds below it.
  */
-function runsOf(col: Column, nk: number, run: number): Group[] {
+function runsOf(col: Column, nk: number, run: number, arena: Arena): Group[] {
   const groups: Group[] = []
   for (let first = 0; first < col.n; first += run) {
     const len = Math.min(run, col.n - first)
-    const lo = new Float64Array(nk).fill(Number.POSITIVE_INFINITY)
-    const hi = new Float64Array(nk).fill(Number.NEGATIVE_INFINITY)
+    const lo = arena.floats(nk).fill(Number.POSITIVE_INFINITY)
+    const hi = arena.floats(nk).fill(Number.NEGATIVE_INFINITY)
     for (let i = first; i < first + len; i++) {
       for (let k = 0; k < nk; k++) {
         const x = col.rows[i * nk + k]!
@@ -113,17 +116,89 @@ function runsOf(col: Column, nk: number, run: number): Group[] {
 }
 
 /**
- * `idx` best first by `score`, ties by index. The flower slot is walked in runs
- * of `GROUP`, and a run of similar pieces has a tight range: its bound cuts more
- * runs, and the best pieces come first, which raises the floor early.
+ * Typed arrays carved out of one buffer that is reused from grid to grid. A
+ * set exclusion can split a solve into hundreds of thousands of grids of a few
+ * thousand builds, and allocating their few dozen small arrays each took longer
+ * than walking them. Whatever was taken before `reset` must no longer be read.
  */
-function byScore(
-  idx: readonly number[],
-  score: (i: number) => number
-): number[] {
-  const scored = idx.map((i) => ({ i, s: score(i) }))
-  scored.sort((a, b) => b.s - a.s || a.i - b.i)
-  return scored.map((x) => x.i)
+export class Arena {
+  private f = new Float64Array(1 << 12)
+  private fAt = 0
+  private i = new Int32Array(1 << 10)
+  private iAt = 0
+
+  /** `n` zeroed floats */
+  floats(n: number): Float64Array {
+    if (this.fAt + n > this.f.length) {
+      // views taken before keep the old buffer alive
+      this.f = new Float64Array(Math.max(2 * this.f.length, n))
+      this.fAt = 0
+    }
+    const out = this.f.subarray(this.fAt, this.fAt + n).fill(0)
+    this.fAt += n
+    return out
+  }
+
+  /** `n` zeroed integers */
+  ints(n: number): Int32Array {
+    if (this.iAt + n > this.i.length) {
+      this.i = new Int32Array(Math.max(2 * this.i.length, n))
+      this.iAt = 0
+    }
+    const out = this.i.subarray(this.iAt, this.iAt + n).fill(0)
+    this.iAt += n
+    return out
+  }
+
+  reset(): void {
+    this.fAt = 0
+    this.iAt = 0
+  }
+}
+
+/**
+ * Every piece of `arts` as a row of the program's keys, per slot, and each
+ * flower's score: what every grid of a solve gathers its columns from, read
+ * once instead of per grid (a set exclusion can make hundreds of thousands).
+ */
+export type PieceRows = {
+  /** per slot, `rows[s][i * keys + k]` for piece `i` of `arts.values[slot]` */
+  rows: Float64Array[]
+  /** per flower piece, its weighted sum, to walk the flower slot best first */
+  flowerScore: Float64Array | undefined
+}
+
+export function pieceRows(
+  p: Program,
+  arts: ArtifactsBySlot,
+  flowerWeights?: Float64Array
+): PieceRows {
+  const nk = p.keys.length
+  const rows = allArtifactSlotKeys.map((slotKey) => {
+    const pieces = arts.values[slotKey]
+    const out = new Float64Array(pieces.length * nk)
+    pieces.forEach((piece, i) => {
+      for (let k = 0; k < nk; k++) {
+        out[i * nk + k] = piece.values[p.keys[k]!] ?? 0
+      }
+    })
+    return out
+  })
+  let flowerScore: Float64Array | undefined
+  if (flowerWeights !== undefined) {
+    const flowers = rows[FLOWER]!
+    flowerScore = new Float64Array(
+      arts.values[allArtifactSlotKeys[FLOWER]!].length
+    )
+    for (let i = 0; i < flowerScore.length; i++) {
+      let score = 0
+      for (let k = 0; k < nk; k++) {
+        score += flowerWeights[k]! * flowers[i * nk + k]!
+      }
+      flowerScore[i] = score
+    }
+  }
+  return { rows, flowerScore }
 }
 
 /** Restrict `arts` to `grid`'s candidates and measure what the bounds need. */
@@ -133,26 +208,34 @@ export function prepareGrid(
   grid: readonly (readonly number[])[],
   flowerWeights?: Float64Array
 ): Grid {
+  return gatherGrid(p, pieceRows(p, arts, flowerWeights), grid)
+}
+
+/** `prepareGrid` from rows read beforehand, its arrays taken from `arena`. */
+export function gatherGrid(
+  p: Program,
+  table: PieceRows,
+  grid: readonly (readonly number[])[],
+  arena: Arena = new Arena()
+): Grid {
   const nk = p.keys.length
-  const cols = allArtifactSlotKeys.map((slotKey, s): Column => {
-    const all = arts.values[slotKey]
+  const cols = allArtifactSlotKeys.map((_, s): Column => {
+    const all = table.rows[s]!
+    const score = table.flowerScore
+    // the flower slot is walked in runs of `GROUP`, and a run of similar pieces
+    // has a tight range: its bound cuts more runs, and the best pieces come
+    // first, which raises the floor early
     const idx =
-      s === FLOWER && flowerWeights !== undefined
-        ? byScore(grid[s]!, (i) => {
-            let score = 0
-            for (let k = 0; k < nk; k++) {
-              score += flowerWeights[k]! * (all[i]!.values[p.keys[k]!] ?? 0)
-            }
-            return score
-          })
+      s === FLOWER && score !== undefined
+        ? [...grid[s]!].sort((a, b) => score[b]! - score[a]! || a - b)
         : grid[s]!
-    const rows = new Float64Array(idx.length * nk)
-    const back = new Int32Array(idx.length)
+    const rows = arena.floats(idx.length * nk)
+    const back = arena.ints(idx.length)
     for (let i = 0; i < idx.length; i++) {
-      const piece = all[idx[i]!]!
+      const from = idx[i]! * nk
       back[i] = idx[i]!
       for (let k = 0; k < nk; k++) {
-        rows[i * nk + k] = piece.values[p.keys[k]!] ?? 0
+        rows[i * nk + k] = all[from + k]!
       }
     }
     return { n: idx.length, rows, back }
@@ -160,7 +243,7 @@ export function prepareGrid(
 
   /** `col` key-major: one key's run of candidates is contiguous */
   const transposed = (col: Column): Float64Array => {
-    const out = new Float64Array(nk * col.n)
+    const out = arena.floats(nk * col.n)
     for (let i = 0; i < col.n; i++) {
       for (let k = 0; k < nk; k++) {
         out[k * col.n + i] = col.rows[i * nk + k]!
@@ -171,58 +254,65 @@ export function prepareGrid(
   const batch = transposed(cols[PLUME]!)
   const flowerT = transposed(cols[FLOWER]!)
 
+  /** per key, the min and max of one slot's pieces */
+  const slotRange = (col: Column): KeyRange => {
+    const lo = arena.floats(nk).fill(Number.POSITIVE_INFINITY)
+    const hi = arena.floats(nk).fill(Number.NEGATIVE_INFINITY)
+    for (let i = 0; i < col.n; i++) {
+      for (let k = 0; k < nk; k++) {
+        const x = col.rows[i * nk + k]!
+        if (x < lo[k]!) {
+          lo[k] = x
+        }
+        if (x > hi[k]!) {
+          hi[k] = x
+        }
+      }
+    }
+    return { lo, hi }
+  }
+  const ranges = FREE.map((s) => slotRange(cols[s]!))
   /**
-   * The range of the *sum* over `slots`: each slot contributes its own min and
-   * max, so the total is the sum of the per-slot ranges (a single-piece range
-   * would be too tight, and the search would prune blocks that hold the answer).
+   * The range of the *sum* over the last `count` slots of `FREE`: each
+   * slot contributes its own min and max, so the total is the sum of the
+   * per-slot ranges (a single-piece range would be too tight, and the search
+   * would prune blocks that hold the answer).
    */
-  const range = (slots: readonly number[]): KeyRange => {
-    const lo = new Float64Array(nk)
-    const hi = new Float64Array(nk)
-    for (const s of slots) {
-      const col = cols[s]!
+  const range = (count: number): KeyRange => {
+    const lo = arena.floats(nk)
+    const hi = arena.floats(nk)
+    for (let r = ranges.length - count; r < ranges.length; r++) {
       // an empty slot makes the grid empty, so its range cannot matter
-      if (col.n === 0) {
+      if (cols[FREE[r]!]!.n === 0) {
         continue
       }
       for (let k = 0; k < nk; k++) {
-        let low = Number.POSITIVE_INFINITY
-        let high = Number.NEGATIVE_INFINITY
-        for (let i = 0; i < col.n; i++) {
-          const x = col.rows[i * nk + k]!
-          if (x < low) {
-            low = x
-          }
-          if (x > high) {
-            high = x
-          }
-        }
-        lo[k] += low
-        hi[k] += high
+        lo[k] += ranges[r]!.lo[k]!
+        hi[k] += ranges[r]!.hi[k]!
       }
     }
     return { lo, hi }
   }
 
-  const groups = runsOf(cols[FLOWER]!, nk, GROUP)
-  const groupLoT = new Float64Array(nk * groups.length)
-  const groupHiT = new Float64Array(nk * groups.length)
+  const groups = runsOf(cols[FLOWER]!, nk, GROUP, arena)
+  const groupLoT = arena.floats(nk * groups.length)
+  const groupHiT = arena.floats(nk * groups.length)
   groups.forEach((group, i) => {
     for (let k = 0; k < nk; k++) {
       groupLoT[k * groups.length + i] = group.lo[k]!
       groupHiT[k * groups.length + i] = group.hi[k]!
     }
   })
-  const circletGroups = runsOf(cols[CIRCLET]!, nk, CIRCLET_GROUP)
+  const circletGroups = runsOf(cols[CIRCLET]!, nk, CIRCLET_GROUP, arena)
 
   const builds = cols.reduce((n, c) => n * c.n, 1)
   return {
     cols,
     batch,
     flowerT,
-    free3: range([CIRCLET, FLOWER, PLUME]),
-    free2: range([FLOWER, PLUME]),
-    free1: range([PLUME]),
+    free3: range(3),
+    free2: range(2),
+    free1: range(1),
     groups,
     groupLoT,
     groupHiT,
@@ -231,9 +321,13 @@ export function prepareGrid(
     // filled in by `prepareKernel`, which numbers the grids' items across a job
     items: 0,
     first: 0,
-    order: Int32Array.from(
-      { length: cols[SANDS]!.n * cols[GOBLET]!.n },
-      (_, i) => i
-    ),
+    order: identity(arena.ints(cols[SANDS]!.n * cols[GOBLET]!.n)),
   }
+}
+
+function identity(order: Int32Array): Int32Array {
+  for (let i = 0; i < order.length; i++) {
+    order[i] = i
+  }
+  return order
 }
