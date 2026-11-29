@@ -1,11 +1,6 @@
 import { assertUnreachable } from '@genshin-optimizer/common/util'
 import type { RequestFilter } from '../common.js'
-import {
-  artSetPerm,
-  countBuilds,
-  filterArts,
-  filterFeasiblePerm,
-} from '../common.js'
+import { artSetPerm, FilterIndex, filterFeasiblePerm } from '../common.js'
 import type { WorkerCommand, WorkerResult } from '../type.js'
 import { BNBSplitWorker } from './BNBSplitWorker/index.js'
 import { ComputeWorker } from './ComputeWorker.js'
@@ -31,7 +26,10 @@ async function handleEvent(e: MessageEvent<WorkerCommand>): Promise<void> {
       }
       break
     case 'iterate':
-      computeWorker.compute(data.filter)
+      await computeWorker.compute(data.filter)
+      break
+    case 'search':
+      await computeWorker.searchFilters(data.filters)
       break
     case 'threshold': {
       splitWorker.setThreshold(data.threshold)
@@ -56,20 +54,48 @@ async function handleEvent(e: MessageEvent<WorkerCommand>): Promise<void> {
         ),
         arts
       )
+      const index = new FilterIndex(arts)
       let count = 0
-      for (const filter of perms) {
-        postMessage({ command: 'split', filter, maxIterateSize })
-        count += countBuilds(filterArts(arts, filter))
+      // With the kernel, permutations that need no split go out in batches, one
+      // kernel solve per batch. An exclusion that allows rainbows can yield
+      // hundreds of thousands of small permutations, and sending each as its
+      // own filter costs more than searching it. Batches of a quarter of
+      // `maxIterateSize` keep the last ones small enough to balance the workers.
+      const batchSize = maxIterateSize / 4
+      let batch: RequestFilter[] = []
+      let batchCount = 0
+      const flush = () => {
+        if (batch.length) postMessage({ command: 'search', filters: batch })
+        batch = []
+        batchCount = 0
       }
+      for (const filter of perms) {
+        const builds = index.count(filter)
+        count += builds
+        if (!computeWorker.kernel || builds > maxIterateSize) {
+          postMessage({ command: 'split', filter, maxIterateSize })
+          continue
+        }
+        if (!builds) continue
+        batch.push(filter)
+        batchCount += builds
+        if (batchCount >= batchSize) flush()
+      }
+      flush()
       postMessage({ resultType: 'count', count })
       break
     }
     case 'setup':
-      try {
-        splitWorker = new BNBSplitWorker(data, (x) => postMessage(x))
-      } catch {
+      // The kernel bounds inside each filter, and the LP split takes longer to
+      // produce a filter than the kernel takes to search one
+      if (data.kernel)
         splitWorker = new DefaultSplitWorker(data, (x) => postMessage(x))
-      }
+      else
+        try {
+          splitWorker = new BNBSplitWorker(data, (x) => postMessage(x))
+        } catch {
+          splitWorker = new DefaultSplitWorker(data, (x) => postMessage(x))
+        }
       computeWorker = new ComputeWorker(data, (x) => postMessage(x))
       break
     default:

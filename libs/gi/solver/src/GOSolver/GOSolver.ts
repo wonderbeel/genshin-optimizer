@@ -1,5 +1,5 @@
 import { optimize } from '@genshin-optimizer/gi/wr'
-import { pruneAll, pruneExclusion } from '../common.js'
+import { countBuilds, pruneAll, pruneExclusion } from '../common.js'
 import { WorkerCoordinator } from '../coordinator.js'
 import type {
   Count,
@@ -10,6 +10,21 @@ import type {
   WorkerCommand,
   WorkerResult,
 } from '../type.js'
+
+/**
+ * Filters per worker with the kernel. The kernel bounds inside a filter, so the
+ * split only shares the work out; a few filters per worker even out their
+ * uneven cost.
+ */
+const KERNEL_FILTERS_PER_WORKER = 6
+
+export type GOSolverOptions = {
+  /**
+   * Search filters with the bounded kernel (`kernel/`) instead of enumerating
+   * every build. Ignored with a graph target (`plotBase`).
+   */
+  kernel?: boolean
+}
 
 export class GOSolver extends WorkerCoordinator<WorkerCommand, WorkerResult> {
   private maxIterateSize = 32_000_000
@@ -30,7 +45,8 @@ export class GOSolver extends WorkerCoordinator<WorkerCommand, WorkerResult> {
   constructor(
     problem: OptProblemInput,
     status: GOSolver['status'],
-    numWorker: number
+    numWorker: number,
+    options: GOSolverOptions = {}
   ) {
     const workers = Array(numWorker)
       .fill(Number.NaN)
@@ -40,7 +56,7 @@ export class GOSolver extends WorkerCoordinator<WorkerCommand, WorkerResult> {
             type: 'module',
           })
       )
-    super(workers, ['iterate', 'split', 'count'], (r, w) => {
+    super(workers, ['iterate', 'search', 'split', 'count'], (r, w) => {
       switch (r.resultType) {
         case 'interim':
           this.interim(r, w)
@@ -68,7 +84,19 @@ export class GOSolver extends WorkerCoordinator<WorkerCommand, WorkerResult> {
       val: Number.NEGATIVE_INFINITY,
     })
 
-    this.notifiedBroadcast(this.preprocess(problem))
+    const setup = this.preprocess(problem)
+    // The kernel only keeps the top N, while a graph needs the best build at
+    // every value of the graph stat, so graphs always enumerate
+    const kernel = options.kernel === true && !setup.plotBase
+    if (kernel)
+      this.maxIterateSize = Math.max(
+        this.maxIterateSize,
+        Math.ceil(
+          countBuilds(setup.arts) / (numWorker * KERNEL_FILTERS_PER_WORKER)
+        )
+      )
+
+    this.notifiedBroadcast({ ...setup, kernel })
   }
 
   async solve() {

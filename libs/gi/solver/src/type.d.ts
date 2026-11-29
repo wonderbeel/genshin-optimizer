@@ -21,6 +21,7 @@ export type WorkerCommand =
   | Setup
   | Split
   | Iterate
+  | Search
   | Threshold
   | Finalize
   | Count
@@ -35,6 +36,10 @@ export interface Setup {
   constraints: { value: OptNode; min: number }[]
   plotBase: OptNode | undefined
   topN: number
+  /** Search filters with the bounded kernel (`kernel/`) instead of enumerating every build */
+  kernel?: boolean
+  /** With the kernel: ms between progress reports inside a filter (default 100) */
+  kernelReportMs?: number
 }
 export interface Split {
   command: 'split'
@@ -44,6 +49,11 @@ export interface Split {
 export interface Iterate {
   command: 'iterate'
   filter: RequestFilter
+}
+/** With the kernel: filters small enough to search together in one kernel solve */
+export interface Search {
+  command: 'search'
+  filters: RequestFilter[]
 }
 export interface Threshold {
   command: 'threshold'

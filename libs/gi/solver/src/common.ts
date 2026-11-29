@@ -599,6 +599,67 @@ export function countBuilds(arts: ArtifactsBySlot): number {
   )
 }
 
+/**
+ * `filterArts` and `countBuilds` for many filters over the same `arts`. Each
+ * slot's pieces are grouped by set once, so a filter costs a lookup per set
+ * instead of a pass over every piece. A set exclusion can turn into hundreds of
+ * thousands of filters.
+ */
+export class FilterIndex {
+  private bySet: Record<ArtifactSlotKey, Map<ArtifactSetKey, number[]>>
+  private all: Record<ArtifactSlotKey, number[]>
+
+  constructor(readonly arts: ArtifactsBySlot) {
+    this.all = objKeyMap(allArtifactSlotKeys, (slot) =>
+      arts.values[slot].map((_, i) => i)
+    )
+    this.bySet = objKeyMap(allArtifactSlotKeys, (slot) => {
+      const bySet = new Map<ArtifactSetKey, number[]>()
+      arts.values[slot].forEach(({ set }, i) => {
+        if (set === undefined) return
+        const list = bySet.get(set)
+        if (list) list.push(i)
+        else bySet.set(set, [i])
+      })
+      return bySet
+    })
+  }
+
+  /** The indices into `arts.values[slot]` of the pieces `filter` keeps, ascending */
+  indices(slot: ArtifactSlotKey, filter: RequestFilter[ArtifactSlotKey]) {
+    const pieces = this.arts.values[slot]
+    switch (filter.kind) {
+      case 'id':
+        return this.all[slot].filter((i) => filter.ids.has(pieces[i].id))
+      case 'exclude':
+        if (!filter.sets.size) return this.all[slot]
+        return this.all[slot].filter((i) => !filter.sets.has(pieces[i].set!))
+      case 'required': {
+        const lists = [...filter.sets].flatMap(
+          (set) => this.bySet[slot].get(set) ?? []
+        )
+        return filter.sets.size > 1 ? lists.sort((a, b) => a - b) : lists
+      }
+    }
+  }
+
+  /** `countBuilds(filterArts(arts, filter))` */
+  count(filter: RequestFilter): number {
+    let count = 1
+    for (const slot of allArtifactSlotKeys) {
+      const f = filter[slot]
+      if (f.kind === 'id') {
+        count *= this.indices(slot, f).length
+        continue
+      }
+      let n = 0
+      for (const set of f.sets) n += this.bySet[slot].get(set)?.length ?? 0
+      count *= f.kind === 'required' ? n : this.all[slot].length - n
+    }
+    return count
+  }
+}
+
 export function* filterFeasiblePerm(
   filters: Iterable<RequestFilter>,
   _artSets: ArtifactsBySlot
