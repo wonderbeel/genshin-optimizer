@@ -10,6 +10,7 @@ import type { WorkerCommand, WorkerResult } from '../type.js'
 import { BNBSplitWorker } from './BNBSplitWorker/index.js'
 import { ComputeWorker } from './ComputeWorker.js'
 import { DefaultSplitWorker } from './DefaultSplitWorker.js'
+import { nextTask } from './nextTask.js'
 
 declare function postMessage(command: WorkerCommand | WorkerResult): void
 
@@ -26,12 +27,7 @@ async function handleEvent(e: MessageEvent<WorkerCommand>): Promise<void> {
       )) {
         postMessage({ command: 'iterate', filter })
         // Suspend here in case a `threshold` is sent over
-        //
-        // Make sure to use task-based mechanisms such as `setTimeout` so that
-        // this function suspends until the next event loop. If we instead use
-        // microtask-based ones such as `Promise.resolved`, the suspension will
-        // not be long enough.
-        await new Promise((r) => setTimeout(r))
+        await nextTask()
       }
       break
     case 'iterate':
