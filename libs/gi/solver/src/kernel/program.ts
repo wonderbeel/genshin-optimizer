@@ -119,10 +119,18 @@ export function compileProgram(
       case 'max': {
         const d = newSlot()
         if (args.length === 0) {
+          const identity =
+            f.operation === 'mul'
+              ? 1
+              : f.operation === 'min'
+                ? Number.POSITIVE_INFINITY
+                : f.operation === 'max'
+                  ? Number.NEGATIVE_INFINITY
+                  : 0
           ops.push({
             op: 'copy',
             d,
-            a: constFor(f.operation === 'mul' ? 1 : 0),
+            a: constFor(identity),
           })
         } else if (args.length === 1) {
           ops.push({ op: 'copy', d, a: args[0]! })

@@ -294,4 +294,60 @@ describe('generated passes', () => {
       }
     }
   })
+
+  test('does not take endwise step when threshold is NaN and clears nonneg on 0 * Inf', () => {
+    const crit = dynRead('critRate')
+    const nanStep = program(
+      [
+        threshold(
+          crit,
+          constant(Number.NaN),
+          constant(10),
+          constant(1)
+        ) as OptNode,
+      ],
+      [Number.NEGATIVE_INFINITY]
+    )
+    const factsStep = factsFor(
+      nanStep,
+      new Float64Array([0]),
+      new Float64Array([100]),
+      [true]
+    )
+    const pass = intervalsFor(nanStep, factsStep)
+    const got = new Ivl(nanStep)
+    const want = new Ivl(nanStep)
+    for (let j = 0; j < LANES; j++) {
+      got.lo[j] = 10
+      got.hi[j] = 20
+      want.lo[j] = 10
+      want.hi[j] = 20
+    }
+    got.run(pass)
+    want.runInterpreted(nanStep)
+    const obj = nanStep.objective * LANES
+    expect(
+      differences(
+        got.hi.subarray(obj, obj + LANES),
+        want.hi.subarray(obj, obj + LANES),
+        'hi'
+      )
+    ).toEqual([])
+    expect(got.hi[obj]).toBe(10)
+
+    const atk = dynRead('atk')
+    const hp = dynRead('hp')
+    const mulZeroInf = program(
+      [prod(atk, hp) as OptNode],
+      [Number.NEGATIVE_INFINITY]
+    )
+    const factsMul = factsFor(
+      mulZeroInf,
+      new Float64Array([0, 0]),
+      new Float64Array([0, Number.POSITIVE_INFINITY]),
+      [true, true]
+    )
+    expect(factsMul.lo[mulZeroInf.objective]).toBe(Number.NEGATIVE_INFINITY)
+    expect(factsMul.nonneg[mulZeroInf.objective]).toBe(0)
+  })
 })

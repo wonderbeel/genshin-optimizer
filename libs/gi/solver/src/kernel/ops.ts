@@ -20,7 +20,7 @@ const PAD_ABS = 1e-12
 
 /** The padded upper bound of a slot, as the search compares it. */
 export function upper(hi: number): number {
-  return hi + Math.abs(hi) * PAD_REL + PAD_ABS
+  return Number.isFinite(hi) ? hi + Math.abs(hi) * PAD_REL + PAD_ABS : hi
 }
 
 /** `res` from `allOperations`: non-linear but piecewise monotone. */

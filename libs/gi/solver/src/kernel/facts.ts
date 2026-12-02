@@ -44,14 +44,19 @@ export function factsFor(
   p: Program,
   keyLo: Float64Array,
   keyHi: Float64Array,
-  keyNonneg: readonly boolean[]
+  keyNonneg: readonly boolean[],
+  keyAbs?: Float64Array
 ): Facts {
   const iv = makeInterval(p)
   const nonneg = new Uint8Array(p.slots)
   const finite = new Uint8Array(p.slots)
   const keyFinite: boolean[] = []
   for (let k = 0; k < p.keys.length; k++) {
-    const slack = SLACK * (Math.abs(keyLo[k]!) + Math.abs(keyHi[k]!))
+    const scale = Math.max(
+      Math.abs(keyLo[k]!) + Math.abs(keyHi[k]!),
+      keyAbs?.[k] ?? 0
+    )
+    const slack = SLACK * scale
     iv.lo[k] = keyNonneg[k] ? Math.max(0, keyLo[k]! - slack) : keyLo[k]! - slack
     iv.hi[k] = keyHi[k]! + slack
     keyFinite.push(Math.abs(iv.lo[k]!) < HUGE && Math.abs(iv.hi[k]!) < HUGE)
@@ -91,7 +96,7 @@ export function factsFor(
         if (op.f === 'max') {
           nonneg[d] = inputsFinite && args.some((s) => nonneg[s] === 1) ? 1 : 0
         } else {
-          nonneg[d] = all(args, nonneg) ? 1 : 0
+          nonneg[d] = inputsFinite && all(args, nonneg) ? 1 : 0
         }
         if (!nonneg[d] && finite[d] && positive(d)) {
           nonneg[d] = 1

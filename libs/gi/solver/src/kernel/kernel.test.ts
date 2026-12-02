@@ -26,7 +26,7 @@ import { bound, makeInterval } from './bounds.js'
 import { Lanes } from './evaluate.js'
 import type { KernelInput, KernelResult } from './index.js'
 import { solveKernelAsync } from './index.js'
-import { LANES } from './ops.js'
+import { LANES, upper } from './ops.js'
 import { compileProgram } from './program.js'
 
 /** The kernel's whole answer, without progress reports. */
@@ -109,8 +109,12 @@ function bruteForce(
     if (!minimum.every((m, i) => !Number.isFinite(m) || values[i]! >= m)) {
       return
     }
+    const value = values[nodes.length - 1]!
+    if (Number.isNaN(value)) {
+      return
+    }
     out.push({
-      value: values[nodes.length - 1]!,
+      value,
       ids: buffer.map((a) => a.id).join('|'),
     })
   }
@@ -378,6 +382,159 @@ describe('kernel', () => {
       (await run([nan, objective()], [0, Number.NEGATIVE_INFINITY])).builds
     ).toEqual([])
     expect((await run([nan], [Number.NEGATIVE_INFINITY])).builds).toEqual([])
+  })
+
+  test('handles constant formulas with zero dynamic keys', async () => {
+    const arts = artsWith(PIECES_PER_SLOT)
+    const nodes = optimize([constant(42) as OptNode], {}, () => false)
+    const got = await solve({
+      nodes,
+      minimum: [Number.NEGATIVE_INFINITY],
+      arts,
+      grids: wholeGrid(arts),
+      topN: TOP_N,
+    })
+    expect(got.builds).toHaveLength(TOP_N)
+    expect(got.builds.map((b) => b.value)).toEqual([42, 42, 42, 42])
+    // distinct builds ranked by index, not piece 0 repeated
+    expect(got.builds.map((b) => b.i)).toEqual([
+      [0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 1],
+      [0, 0, 0, 0, 2],
+      [0, 0, 0, 1, 0],
+    ])
+  })
+
+  test('stays exact when a piece carries a NaN stat', async () => {
+    const arts = artsWith(PIECES_PER_SLOT)
+    arts.values.flower[1] = {
+      ...arts.values.flower[1]!,
+      values: { ...arts.values.flower[1]!.values, atk: Number.NaN },
+    }
+    const nodes = optimize([objective() as OptNode], {}, () => false)
+    const minimum = [Number.NEGATIVE_INFINITY]
+    const truth = bruteForce(nodes, minimum, arts)
+    const got = await solve({
+      nodes,
+      minimum,
+      arts,
+      grids: wholeGrid(arts),
+      topN: TOP_N,
+    })
+    expectTopN(truth, got, arts)
+
+    // A NaN input to `threshold` takes the fail branch (finite!), so `slotRange`
+    // and `runsOf` must propagate NaN instead of ignoring it and pruning the build.
+    const nanFallback = threshold(
+      dynRead('atk'),
+      constant(100),
+      constant(10),
+      constant(500)
+    )
+    const stepNodes = optimize([nanFallback as OptNode], {}, () => false)
+    const stepTruth = bruteForce(stepNodes, minimum, arts)
+    const stepGot = await solve({
+      nodes: stepNodes,
+      minimum,
+      arts,
+      grids: wholeGrid(arts),
+      topN: TOP_N,
+    })
+    expectTopN(stepTruth, stepGot, arts)
+  })
+
+  test('matches precompute at float constraint and step boundaries across sum orders', async () => {
+    // 0.05 + 0.1 + 0.1 + 0.2 + 0.1 + 0.15 = 0.7000000000000001 in canonical order,
+    // but 0.7 in SLOT_ORDER and in (base+sands+goblet+circlet)+(flower+plume).
+    // Swapping the weights reverses the 1-ULP difference.
+    const cutoff = 0.7000000000000001
+    const mk = (
+      id: string,
+      critRate: number,
+      atk: number
+    ): ArtifactBuildData => ({
+      id,
+      values: { critRate, atk },
+    })
+    const arts: ArtifactsBySlot = {
+      base: { critRate: 0.05, atk: 100 },
+      values: {
+        // Piece 0 of every slot: canon=cutoff (passes), SLOT_ORDER=0.7 (fails), atk moderate
+        // Piece 1 of every slot: canon=0.7 (fails), SLOT_ORDER=cutoff (passes), atk huge
+        // Piece 2 of every slot: safely feasible fallback with lower atk
+        flower: [mk('f0', 0.1, 100), mk('f1', 0.2, 500), mk('f2', 0.2, 10)],
+        plume: [mk('p0', 0.1, 100), mk('p1', 0.15, 500), mk('p2', 0.2, 10)],
+        sands: [mk('s0', 0.2, 100), mk('s1', 0.1, 500), mk('s2', 0.2, 10)],
+        goblet: [mk('g0', 0.1, 100), mk('g1', 0.1, 500), mk('g2', 0.2, 10)],
+        circlet: [mk('c0', 0.15, 100), mk('c1', 0.1, 500), mk('c2', 0.2, 10)],
+      },
+    }
+
+    // 1) Constraint boundary: piece-1 combo must NOT pass and prune piece-0 combo,
+    //    and piece-0 combo must NOT be rejected for rounding to 0.7 in SLOT_ORDER.
+    const crit = dynRead('critRate')
+    const atk = dynRead('atk')
+    const constrainedNodes = optimize(
+      [crit as OptNode, atk as OptNode],
+      {},
+      () => false
+    )
+    const constrainedMin = [cutoff, Number.NEGATIVE_INFINITY]
+    const constrainedTruth = bruteForce(constrainedNodes, constrainedMin, arts)
+    const constrainedGot = await solve({
+      nodes: constrainedNodes,
+      minimum: constrainedMin,
+      arts,
+      grids: wholeGrid(arts),
+      topN: TOP_N,
+    })
+    expectTopN(constrainedTruth, constrainedGot, arts)
+
+    // 2) Discontinuous step boundary: piece-0 combo triggers +10000 in canonical
+    //    order even though grouped/SLOT_ORDER sums round 1 ULP below `cutoff`.
+    const stepObj = sum(
+      atk,
+      threshold(crit, constant(cutoff), constant(10000), constant(0))
+    )
+    const stepNodes = optimize([stepObj as OptNode], {}, () => false)
+    const stepMin = [Number.NEGATIVE_INFINITY]
+    const stepTruth = bruteForce(stepNodes, stepMin, arts)
+    const stepGot = await solve({
+      nodes: stepNodes,
+      minimum: stepMin,
+      arts,
+      grids: wholeGrid(arts),
+      topN: TOP_N,
+    })
+    expectTopN(stepTruth, stepGot, arts)
+  })
+
+  test('handles negative objectives, topN = 0, and non-finite upper bounds', async () => {
+    expect(upper(Number.NEGATIVE_INFINITY)).toBe(Number.NEGATIVE_INFINITY)
+    expect(upper(Number.POSITIVE_INFINITY)).toBe(Number.POSITIVE_INFINITY)
+
+    const arts = artsWith(PIECES_PER_SLOT)
+    const negObj = prod(constant(-1), dynRead('atk'))
+    const nodes = optimize([negObj as OptNode], {}, () => false)
+    const minimum = [Number.NEGATIVE_INFINITY]
+    const truth = bruteForce(nodes, minimum, arts)
+    const got = await solve({
+      nodes,
+      minimum,
+      arts,
+      grids: wholeGrid(arts),
+      topN: TOP_N,
+    })
+    expectTopN(truth, got, arts)
+
+    const empty = await solve({
+      nodes,
+      minimum,
+      arts,
+      grids: wholeGrid(arts),
+      topN: 0,
+    })
+    expect(empty.builds).toEqual([])
   })
 })
 

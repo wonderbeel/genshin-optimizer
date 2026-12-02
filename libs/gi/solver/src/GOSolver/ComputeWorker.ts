@@ -214,6 +214,17 @@ export class ComputeWorker {
       sent.skipped = covered - evaluated
     }
 
+    const tieKey = (i: readonly number[]) =>
+      allArtifactSlotKeys
+        .map((slot, s) => arts.values[slot][i[s]]!.id)
+        .filter((id) => id)
+        .sort()
+        .join()
+    const tieBreak = (a: readonly number[], b: readonly number[]) => {
+      const x = tieKey(a)
+      const y = tieKey(b)
+      return x < y ? -1 : x > y ? 1 : 0
+    }
     const result = await solveKernelAsync(
       {
         nodes,
@@ -224,6 +235,7 @@ export class ComputeWorker {
         floor: this.threshold,
         // once a threshold is known, the seed climb rarely beats it
         seed: this.threshold === Number.NEGATIVE_INFINITY,
+        tieBreak,
       },
       {
         interval: this.reportMs,

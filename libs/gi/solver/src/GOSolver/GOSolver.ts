@@ -204,7 +204,7 @@ export class GOSolver extends WorkerCoordinator<WorkerCommand, WorkerResult> {
     if (r.buildValues) {
       const { topN } = this,
         oldThreshold =
-          this.buildValues[topN - 1].val ?? Number.NEGATIVE_INFINITY
+          this.buildValues[topN - 1]?.val ?? Number.NEGATIVE_INFINITY
 
       this.buildValues = this.buildValues.filter(({ w }) => w !== worker)
       this.buildValues.push(
@@ -213,8 +213,8 @@ export class GOSolver extends WorkerCoordinator<WorkerCommand, WorkerResult> {
       this.buildValues.sort((a, b) => b.val - a.val).splice(topN)
 
       const threshold =
-        this.buildValues[topN - 1].val ?? Number.NEGATIVE_INFINITY
-      if (oldThreshold !== threshold)
+        this.buildValues[topN - 1]?.val ?? Number.NEGATIVE_INFINITY
+      if (threshold > oldThreshold)
         this.broadcast({ command: 'threshold', threshold })
     }
   }

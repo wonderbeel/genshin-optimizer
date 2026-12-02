@@ -41,14 +41,14 @@ export function seedBound(
   const score = (g: Grid, picks: readonly number[][]): number[] => {
     for (let j = 0; j < picks.length; j++) {
       const pick = picks[j]!
-      // the same sum order as the search (base, then SLOT_ORDER), so the floor is
-      // a value the search reproduces exactly
+      // sum in canonical slot order (`allArtifactSlotKeys`), matching `precompute`
+      // and `Solve.offer` bit for bit on constraint boundaries
       for (let k = 0; k < nk; k++) {
         data[k * LANES + j] = base[k]!
       }
-      for (let pos = 0; pos < SLOT_ORDER.length; pos++) {
-        const col = g.cols[SLOT_ORDER[pos]!]!
-        const row = pick[pos]! * nk
+      for (let s = 0; s < g.cols.length; s++) {
+        const col = g.cols[s]!
+        const row = pick[s]! * nk
         for (let k = 0; k < nk; k++) {
           data[k * LANES + j] += col.rows[row + k]!
         }
@@ -74,7 +74,10 @@ export function seedBound(
         out.push(Number.NEGATIVE_INFINITY)
         continue
       }
-      found.set(picks[j]!.join(','), value)
+      const pick = picks[j]!
+      // key by global artifact indices so grids never collide on local indices
+      const key = g.cols.map((col, s) => col.back[pick[s]!]!).join(',')
+      found.set(key, value)
       out.push(value)
     }
     return out
@@ -83,7 +86,7 @@ export function seedBound(
   for (const g of [...grids]
     .sort((a, b) => b.builds - a.builds)
     .slice(0, SEED_GRIDS)) {
-    const lens = SLOT_ORDER.map((s) => g.cols[s]!.n)
+    const lens = g.cols.map((c) => c.n)
     if (lens.some((n) => n === 0)) {
       continue
     }
@@ -92,10 +95,10 @@ export function seedBound(
       let current = score(g, [pick])[0]!
       for (let round = 0; round < SEED_ROUNDS; round++) {
         let improved = false
-        for (let pos = 0; pos < lens.length; pos++) {
-          const was = pick[pos]!
+        for (const s of SLOT_ORDER) {
+          const was = pick[s]!
           const others: number[] = []
-          for (let i = 0; i < lens[pos]!; i++) {
+          for (let i = 0; i < lens[s]!; i++) {
             if (i !== was) {
               others.push(i)
             }
@@ -106,7 +109,7 @@ export function seedBound(
             const chunk = others.slice(at, at + LANES)
             const picks = chunk.map((i) => {
               const next = [...pick]
-              next[pos] = i
+              next[s] = i
               return next
             })
             const values = score(g, picks)
@@ -117,7 +120,7 @@ export function seedBound(
               }
             }
           }
-          pick[pos] = best
+          pick[s] = best
           improved ||= best !== was
         }
         if (!improved) {
@@ -129,5 +132,5 @@ export function seedBound(
 
   const values = [...found.values()].sort((a, b) => b - a)
   const bound = values[topN - 1]
-  return bound !== undefined && bound > 0 ? bound : undefined
+  return bound !== undefined && Number.isFinite(bound) ? bound : undefined
 }

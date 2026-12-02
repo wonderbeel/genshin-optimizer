@@ -8,10 +8,9 @@
  * Every branch matches the interpreted reference pass (`boundInterpreted`,
  * `evalInterpreted`, `Ivl.runInterpreted`) statement for statement, including
  * rules the graph does not state: a NaN end makes a range unbounded, `mul`
- * takes the min and max of the four products, `sum_frac` is only monotone while
- * both operands are >= 0, and the evaluator's `min`/`max` compare instead of
- * calling `Math.min`. `codegen.test.ts` holds the two implementations to each
- * other bit for bit.
+ * takes the min and max of the four products, and `sum_frac` is only monotone
+ * while both operands are >= 0. `codegen.test.ts` holds the two implementations
+ * to each other bit for bit.
  *
  * Functions are cached by their source, so programs lowered from the same graph
  * share functions the JIT has already optimized.
@@ -291,7 +290,9 @@ function endwise(op: Op, facts: Facts, maybeNaN: ReadonlySet<number>): boolean {
     case 'fold':
       switch (op.f) {
         case 'add':
-          return op.args.every((s) => facts.finite[s])
+          return (
+            facts.finite[op.d] === 1 && op.args.every((s) => facts.finite[s])
+          )
         case 'mul':
           return (
             mulPlain(op.args, facts) && op.args.every((s) => facts.nonneg[s])
@@ -305,7 +306,10 @@ function endwise(op: Op, facts: Facts, maybeNaN: ReadonlySet<number>): boolean {
       return sumFracPlain(op.x, op.c, facts)
     case 'step':
       return (
-        !maybeNaN.has(op.x) && !Number.isNaN(op.pass) && !Number.isNaN(op.fail)
+        !maybeNaN.has(op.x) &&
+        !Number.isNaN(op.y) &&
+        !Number.isNaN(op.pass) &&
+        !Number.isNaN(op.fail)
       )
     case 'select':
       return inputs(op).every((s) => !maybeNaN.has(s))
@@ -534,7 +538,9 @@ function intervalStatements(
           return loop([
             `const l = ${args.map(lo).join(' + ')}`,
             `const h = ${args.map(hi).join(' + ')}`,
-            ...store(!args.every((s) => facts?.finite[s])),
+            ...store(
+              !facts?.finite[op.d] || !args.every((s) => facts?.finite[s])
+            ),
           ])
         case 'mul': {
           const plain = facts !== undefined && mulPlain(args, facts)
@@ -824,25 +830,12 @@ function valueStatements(op: Op): string[] {
           '}',
         ]
       }
-      // compare like `evalInterpreted` instead of calling Math.min, which
-      // returns NaN when any operand is NaN
-      const pick = op.f === 'min' ? '<' : '>'
-      const lines = ['for (let j = 0; j < LANES; j++) {']
-      args.forEach((arg, i) => lines.push(indent(`const x${i} = ${v(arg)}`)))
-      let carried = 'x0'
-      for (let i = 1; i < args.length; i++) {
-        const last = i === args.length - 1
-        const target = last ? d : `m${i}`
-        const declare = last ? '' : 'const '
-        lines.push(
-          indent(
-            `${declare}${target} = x${i} ${pick} ${carried} ? x${i} : ${carried}`
-          )
-        )
-        carried = target
-      }
-      lines.push('}')
-      return lines
+      const pick = op.f === 'min' ? 'Math.min' : 'Math.max'
+      return [
+        'for (let j = 0; j < LANES; j++) {',
+        indent(`${d} = ${pick}(${args.map(v).join(', ')})`),
+        '}',
+      ]
     }
     case 'sum_frac':
       return [

@@ -64,10 +64,7 @@ export function evalInterpreted(p: Program, v: Float64Array): void {
             for (let i = 1; i < op.args.length; i++) {
               const s = op.args[i]! * LANES
               for (let j = 0; j < LANES; j++) {
-                const x = v[s + j]!
-                if (x < v[d + j]!) {
-                  v[d + j] = x
-                }
+                v[d + j] = Math.min(v[d + j]!, v[s + j]!)
               }
             }
             break
@@ -76,10 +73,7 @@ export function evalInterpreted(p: Program, v: Float64Array): void {
             for (let i = 1; i < op.args.length; i++) {
               const s = op.args[i]! * LANES
               for (let j = 0; j < LANES; j++) {
-                const x = v[s + j]!
-                if (x > v[d + j]!) {
-                  v[d + j] = x
-                }
+                v[d + j] = Math.max(v[d + j]!, v[s + j]!)
               }
             }
             break
@@ -123,6 +117,65 @@ export function evalInterpreted(p: Program, v: Float64Array): void {
         }
         break
       }
+    }
+  }
+}
+
+/** Allocate a scalar register buffer with constant slots pre-filled, for `evalOne`. */
+export function makeScalarValues(p: Program): Float64Array {
+  const v = new Float64Array(p.slots)
+  for (const c of p.consts) {
+    v[c.slot] = c.value
+  }
+  return v
+}
+
+/**
+ * Evaluate a single build through `p`, matching `precompute` bit for bit once
+ * the caller fills `v[0..p.keys.length - 1]` in canonical slot order.
+ */
+export function evalOne(p: Program, v: Float64Array): void {
+  for (const op of p.ops) {
+    switch (op.op) {
+      case 'copy':
+        v[op.d] = v[op.a]!
+        break
+      case 'fold': {
+        const args = op.args
+        let acc = v[args[0]!]!
+        switch (op.f) {
+          case 'add':
+            for (let i = 1; i < args.length; i++) acc += v[args[i]!]!
+            break
+          case 'mul':
+            for (let i = 1; i < args.length; i++) acc *= v[args[i]!]!
+            break
+          case 'min':
+            for (let i = 1; i < args.length; i++)
+              acc = Math.min(acc, v[args[i]!]!)
+            break
+          case 'max':
+            for (let i = 1; i < args.length; i++)
+              acc = Math.max(acc, v[args[i]!]!)
+            break
+        }
+        v[op.d] = acc
+        break
+      }
+      case 'sum_frac': {
+        const x = v[op.x]!
+        v[op.d] = x / (x + v[op.c]!)
+        break
+      }
+      case 'res':
+        v[op.d] = resFn(v[op.a]!)
+        break
+      case 'select':
+        v[op.d] = v[op.x]! >= v[op.y]! ? v[op.pass]! : v[op.fail]!
+        break
+      case 'step':
+        v[op.d] = v[op.x]! >= op.y ? op.pass : op.fail
+        break
     }
   }
 }

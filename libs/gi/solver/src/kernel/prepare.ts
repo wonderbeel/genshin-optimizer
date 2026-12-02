@@ -28,8 +28,17 @@ import { LANES } from './ops.js'
 import type { Program } from './program.js'
 import { compileProgram } from './program.js'
 import { SEED_GRIDS, seedBound } from './seed.js'
-import type { KernelBuild, KernelResult, SolveSetup } from './solve.js'
+import type {
+  KernelBuild,
+  KernelResult,
+  SolveSetup,
+  TieBreak,
+} from './solve.js'
 import { resultOf, Solve } from './solve.js'
+
+/** Outward rounding pad on non-integer key intervals (`<< facts.ts`'s `SLACK = 1e-9`). */
+const KEY_SLACK_REL = 1e-11
+const SAFE_INT_SUM = 2 ** 52
 
 export type KernelInput = {
   /** `[...constraints, objective]`, as `ComputeWorker` holds them */
@@ -47,6 +56,8 @@ export type KernelInput = {
   floor?: number
   /** Climb to a floor from this problem's own builds first (default true). */
   seed?: boolean
+  /** Tie-breaker for builds with equal objective values (defaults to artifact index order). */
+  tieBreak?: TieBreak
 }
 
 /**
@@ -56,7 +67,8 @@ export type KernelInput = {
  * and generating again per filter would dominate the cost of a small filter.
  */
 type Shared = SolveSetup & {
-  table: PieceRows
+  /** outward rounding pad per key (0 for exact integer keys) */
+  keySlack: Float64Array
   /** scratch interval for `blockOrder`, which fills it in full for each block */
   blockIv: Interval
 }
@@ -90,13 +102,21 @@ function sharedFor({ nodes, minimum, arts }: KernelInput): Shared {
     base[k] = arts.base[p.keys[k]!] ?? 0
   }
   const table = pieceRows(p, arts, flowerWeights(p, base, arts))
-  const facts = factsOf(p, base, table)
+  const { facts, keySlack, keyNonneg } = factsOf(p, base, table)
+  const liveLo = liveEnds(p, facts).lo
+  const keyLo = new Uint8Array(p.keys.length)
+  for (let k = 0; k < p.keys.length; k++) {
+    if (!liveLo[k]) continue
+    keyLo[k] = keyNonneg[k] && keySlack[k]! > 0 ? 2 : 1
+  }
   const shared: Shared = {
     p,
     base,
     table,
     intervals: intervalsFor(p, facts),
-    keyLo: liveEnds(p, facts).lo.slice(0, p.keys.length),
+    keyLo,
+    keyNonneg,
+    keySlack,
     spare: [],
     blockIv: makeInterval(p),
   }
@@ -108,31 +128,49 @@ function sharedFor({ nodes, minimum, arts }: KernelInput): Shared {
  * The facts (`facts.ts`) of a solve, taken over the box that every block's key
  * sums lie in: per key, the base plus each slot's least and greatest piece.
  */
-function factsOf(p: Program, base: Float64Array, table: PieceRows): Facts {
+function factsOf(
+  p: Program,
+  base: Float64Array,
+  table: PieceRows
+): { facts: Facts; keySlack: Float64Array; keyNonneg: Uint8Array } {
   const nk = p.keys.length
   const keyLo = Float64Array.from(base)
   const keyHi = Float64Array.from(base)
-  const keyNonneg = Array.from(base, (x) => x >= 0)
+  const keyAbs = Float64Array.from(base, (x) => Math.abs(x))
+  const keyNonnegBool = Array.from(base, (x) => x >= 0)
+  const keyInt = Array.from(base, (x) => Number.isInteger(x))
   for (const rows of table.rows) {
+    if (rows.length === 0) continue
     const lo = new Float64Array(nk).fill(Number.POSITIVE_INFINITY)
     const hi = new Float64Array(nk).fill(Number.NEGATIVE_INFINITY)
+    const maxAbs = new Float64Array(nk)
     for (let i = 0; i < rows.length; i += nk) {
       for (let k = 0; k < nk; k++) {
         const x = rows[i + k]!
         lo[k] = Math.min(lo[k]!, x)
         hi[k] = Math.max(hi[k]!, x)
-        if (!(x >= 0)) keyNonneg[k] = false
+        maxAbs[k] = Math.max(maxAbs[k]!, Math.abs(x))
+        if (!(x >= 0)) keyNonnegBool[k] = false
+        if (!Number.isInteger(x)) keyInt[k] = false
       }
     }
     for (let k = 0; k < nk; k++) {
-      // a slot with no pieces leaves no block to bound
-      if (lo[k]! <= hi[k]!) {
-        keyLo[k] += lo[k]!
-        keyHi[k] += hi[k]!
-      }
+      keyLo[k] += lo[k]!
+      keyHi[k] += hi[k]!
+      keyAbs[k] += maxAbs[k]!
     }
   }
-  return factsFor(p, keyLo, keyHi, keyNonneg)
+  const keySlack = new Float64Array(nk)
+  const keyNonneg = new Uint8Array(nk)
+  for (let k = 0; k < nk; k++) {
+    keyNonneg[k] = keyNonnegBool[k] ? 1 : 0
+    if (keyInt[k] && keyAbs[k]! <= SAFE_INT_SUM) continue
+    if (Number.isFinite(keyAbs[k]!)) {
+      keySlack[k] = KEY_SLACK_REL * keyAbs[k]!
+    }
+  }
+  const facts = factsFor(p, keyLo, keyHi, keyNonnegBool, keyAbs)
+  return { facts, keySlack, keyNonneg }
 }
 
 /**
@@ -196,7 +234,7 @@ function flowerWeights(
  * search time depends on where the best pieces happen to sit.
  */
 function blockOrder(s: Shared, g: Grid, arena: Arena): Int32Array {
-  const { p, base, blockIv: iv } = s
+  const { p, base, blockIv: iv, keyNonneg } = s
   const nk = p.keys.length
   const sands = g.cols[SANDS]!
   const goblet = g.cols[GOBLET]!
@@ -206,7 +244,8 @@ function blockOrder(s: Shared, g: Grid, arena: Arena): Int32Array {
       for (let k = 0; k < nk; k++) {
         const pre =
           base[k]! + sands.rows[a * nk + k]! + goblet.rows[b * nk + k]!
-        iv.lo[k] = pre + g.free3.lo[k]!
+        const l = pre + g.free3.lo[k]!
+        iv.lo[k] = keyNonneg[k] && l < 0 ? 0 : l
         iv.hi[k] = pre + g.free3.hi[k]!
       }
       bound(p, iv)
@@ -223,7 +262,7 @@ function prepareOne(
   grid: KernelInput['grids'][number],
   arena: Arena
 ): Grid {
-  const g = gatherGrid(s.p, s.table, grid, arena)
+  const g = gatherGrid(s.p, s.table, grid, arena, s.keySlack)
   g.order = blockOrder(s, g, arena)
   return g
 }
@@ -239,7 +278,7 @@ function buildsOf(grid: KernelInput['grids'][number]): number {
  */
 function start(input: KernelInput) {
   const s = sharedFor(input)
-  const solve = new Solve(s, input.topN)
+  const solve = new Solve(s, input.topN, input.tieBreak)
   if (input.floor !== undefined) {
     solve.raise(input.floor)
   }

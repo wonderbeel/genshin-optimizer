@@ -259,4 +259,43 @@ describe('ComputeWorker with the kernel', () => {
     )
     expect(got.seen).toBe(got.total)
   })
+
+  it('breaks ties by sorted artifact ids the same way as enumerating', async () => {
+    // Array order is reversed relative to artifact id order, and every piece
+    // has identical stats so all builds tie at the exact same value.
+    const arts: ArtifactsBySlot = {
+      base: { atk: 100 },
+      values: Object.fromEntries(
+        allArtifactSlotKeys.map((slot) => [
+          slot,
+          [2, 1, 0].map((n) => ({
+            id: `${slot}-${n}`,
+            set: 'GladiatorsFinale',
+            values: { atk: 50 },
+          })),
+        ])
+      ) as unknown as ArtifactsBySlot['values'],
+    }
+    const solveWith = async (kernel: boolean) => {
+      const worker = new ComputeWorker(
+        {
+          command: 'setup',
+          arts,
+          optTarget: dynRead('atk') as OptNode,
+          constraints: [],
+          plotBase: undefined,
+          topN: TOP_N,
+          kernel,
+        },
+        () => {}
+      )
+      await worker.compute(everything)
+      worker.refresh(true)
+      return worker.builds.map((b) => ({
+        value: b.value,
+        ids: [...b.artifactIds].sort().join(','),
+      }))
+    }
+    expect(await solveWith(true)).toEqual(await solveWith(false))
+  })
 })

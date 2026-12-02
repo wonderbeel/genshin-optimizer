@@ -116,11 +116,16 @@ function runsOf(col: Column, nk: number, run: number, arena: Arena): Group[] {
     for (let i = first; i < first + len; i++) {
       for (let k = 0; k < nk; k++) {
         const x = col.rows[i * nk + k]!
-        if (x < lo[k]!) {
-          lo[k] = x
-        }
-        if (x > hi[k]!) {
-          hi[k] = x
+        if (Number.isNaN(x)) {
+          lo[k] = Number.NaN
+          hi[k] = Number.NaN
+        } else {
+          if (x < lo[k]!) {
+            lo[k] = x
+          }
+          if (x > hi[k]!) {
+            hi[k] = x
+          }
         }
       }
     }
@@ -211,7 +216,7 @@ export function pieceRows(
     })
     return out
   })
-  if (flowerWeights === undefined) {
+  if (flowerWeights === undefined || nk === 0) {
     return { rows, ranks: undefined }
   }
   const ranks = rows.map((slot): SlotRanks => {
@@ -376,7 +381,8 @@ export function gatherGrid(
   p: Program,
   table: PieceRows,
   grid: readonly (readonly number[])[],
-  arena: Arena = new Arena()
+  arena: Arena = new Arena(),
+  keySlack?: Float64Array
 ): Grid {
   const nk = p.keys.length
   const cols = allArtifactSlotKeys.map((_, s): Column => {
@@ -420,11 +426,16 @@ export function gatherGrid(
     for (let i = 0; i < col.n; i++) {
       for (let k = 0; k < nk; k++) {
         const x = col.rows[i * nk + k]!
-        if (x < lo[k]!) {
-          lo[k] = x
-        }
-        if (x > hi[k]!) {
-          hi[k] = x
+        if (Number.isNaN(x)) {
+          lo[k] = Number.NaN
+          hi[k] = Number.NaN
+        } else {
+          if (x < lo[k]!) {
+            lo[k] = x
+          }
+          if (x > hi[k]!) {
+            hi[k] = x
+          }
         }
       }
     }
@@ -446,6 +457,14 @@ export function gatherGrid(
       for (let k = 0; k < nk; k++) {
         lo[k] += ranges[r]!.lo[k]!
         hi[k] += ranges[r]!.hi[k]!
+      }
+    }
+    if (keySlack) {
+      // widen non-integer keys outward so different f64 sum orders cannot
+      // flip a discontinuous threshold (`step` / `select`) past its boundary
+      for (let k = 0; k < nk; k++) {
+        lo[k] -= keySlack[k]!
+        hi[k] += keySlack[k]!
       }
     }
     return { lo, hi }
@@ -480,8 +499,9 @@ export function gatherGrid(
   const plumeHiT = arena.floats(nk * plumeGroups.length)
   plumeGroups.forEach((group, i) => {
     for (let k = 0; k < nk; k++) {
-      plumeLoT[k * plumeGroups.length + i] = group.lo[k]!
-      plumeHiT[k * plumeGroups.length + i] = group.hi[k]!
+      const slack = keySlack ? keySlack[k]! : 0
+      plumeLoT[k * plumeGroups.length + i] = group.lo[k]! - slack
+      plumeHiT[k * plumeGroups.length + i] = group.hi[k]! + slack
     }
   })
 

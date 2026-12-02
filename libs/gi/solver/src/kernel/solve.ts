@@ -16,11 +16,11 @@
 import type { Interval } from './bounds.js'
 import { bound, hopeless, makeInterval } from './bounds.js'
 import type { IntervalPass } from './codegen.js'
-import { Lanes } from './evaluate.js'
-import type { Grid } from './grid.js'
+import { evalOne, Lanes, makeScalarValues } from './evaluate.js'
+import type { Grid, PieceRows } from './grid.js'
 import { CIRCLET, FLOWER, GOBLET, PLUME, SANDS } from './grid.js'
 import { hopelessLane, Ivl } from './ivl.js'
-import { LANES } from './ops.js'
+import { LANES, upper } from './ops.js'
 import type { Program } from './program.js'
 
 /** Rows queued before a flush; a multiple of `LANES` keeps the bound passes full. */
@@ -29,15 +29,26 @@ const FLUSH = 16 * LANES
 /** `i[s]` indexes `arts.values[allArtifactSlotKeys[s]]` */
 export type KernelBuild = { value: number; i: number[] }
 
+/** Comparator for builds with equal objective values (negative means `a` ranks before `b`). */
+export type TieBreak = (a: readonly number[], b: readonly number[]) => number
+
 /** What a solve needs from `prepare.ts`, shared by every solve of a worker. */
 export type SolveSetup = {
   p: Program
   /** base stats per read key, the sum every build starts from */
   base: Float64Array
+  /** per-slot stat rows in canonical slot order, for exact candidate verification */
+  table: PieceRows
   /** the interval pass generated for the solve's facts */
   intervals: IntervalPass
-  /** per key, whether `intervals` reads its low end; lane fills skip the others */
+  /**
+   * Per key, how `intervals` uses its low end:
+   * 0 = dead (skip writing `lo`), 1 = live, 2 = live and clamp `>= 0`
+   * (non-negative float key widened by `keySlack`).
+   */
   keyLo: Uint8Array
+  /** per key, whether the sum is provably non-negative (clamp `iv.lo >= 0` in scalar bounds) */
+  keyNonneg: Uint8Array
   /** register files of finished solves, taken by the next one */
   spare: Registers[]
 }
@@ -58,6 +69,7 @@ export function resultOf(buildsCount: number, solve: Solve): KernelResult {
 /** A solve's register files: everything sized by its program alone. */
 export type Registers = {
   lanes: Lanes
+  scalarVal: Float64Array
   iv: Interval
   ivl: Ivl
   rowIvl: Ivl
@@ -139,15 +151,22 @@ export class Solve {
   private survivors = 0
 
   private readonly intervals: IntervalPass
+  private readonly table: PieceRows
   private readonly keyLo: Uint8Array
+  private readonly keyNonneg: Uint8Array
+  private readonly scalarVal: Float64Array
+  private readonly tieBreak: TieBreak
   private readonly spare: Registers[]
 
-  constructor(setup: SolveSetup, topN: number) {
+  constructor(setup: SolveSetup, topN: number, tieBreak: TieBreak = compare) {
     const p = setup.p
     this.p = p
     this.base = setup.base
+    this.table = setup.table
     this.intervals = setup.intervals
     this.keyLo = setup.keyLo
+    this.keyNonneg = setup.keyNonneg
+    this.tieBreak = tieBreak
     this.spare = setup.spare
     this.nk = p.keys.length
     this.topN = topN
@@ -155,6 +174,7 @@ export class Solve {
     // spend most of their time allocating them
     const registers = this.spare.pop() ?? {
       lanes: new Lanes(p),
+      scalarVal: makeScalarValues(p),
       iv: makeInterval(p),
       ivl: new Ivl(p),
       rowIvl: new Ivl(p),
@@ -162,6 +182,7 @@ export class Solve {
       plumeIvl: new Ivl(p),
     }
     this.lanes = registers.lanes
+    this.scalarVal = registers.scalarVal
     this.iv = registers.iv
     this.ivl = registers.ivl
     this.rowIvl = registers.rowIvl
@@ -184,6 +205,7 @@ export class Solve {
   release(): void {
     this.spare.push({
       lanes: this.lanes,
+      scalarVal: this.scalarVal,
       iv: this.iv,
       ivl: this.ivl,
       rowIvl: this.rowIvl,
@@ -213,9 +235,11 @@ export class Solve {
     const lo = this.iv.lo
     const hi = this.iv.hi
 
+    const keyNonneg = this.keyNonneg
     for (let k = 0; k < nk; k++) {
       pre2[k] = base[k]! + sands.rows[a * nk + k]! + goblet.rows[b * nk + k]!
-      lo[k] = pre2[k]! + g.free3.lo[k]!
+      const l = pre2[k]! + g.free3.lo[k]!
+      lo[k] = keyNonneg[k] && l < 0 ? 0 : l
       hi[k] = pre2[k]! + g.free3.hi[k]!
     }
     if (this.cut()) {
@@ -230,7 +254,8 @@ export class Solve {
     for (const run of g.circletGroups) {
       if (run.len > 1) {
         for (let k = 0; k < nk; k++) {
-          lo[k] = pre2[k]! + run.lo[k]! + g.free2.lo[k]!
+          const l = pre2[k]! + run.lo[k]! + g.free2.lo[k]!
+          lo[k] = keyNonneg[k] && l < 0 ? 0 : l
           hi[k] = pre2[k]! + run.hi[k]! + g.free2.hi[k]!
         }
         if (this.cut()) {
@@ -249,8 +274,10 @@ export class Solve {
         const keyLo = this.keyLo
         for (let k = 0; k < nk; k++) {
           const sum = pre2[k]! + circlet.rows[at + k]!
-          if (keyLo[k]) {
-            laneLo[k * LANES + j] = sum + g.free2.lo[k]!
+          const loMode = keyLo[k]!
+          if (loMode) {
+            const l = sum + g.free2.lo[k]!
+            laneLo[k * LANES + j] = loMode === 2 && l < 0 ? 0 : l
           }
           laneHi[k * LANES + j] = sum + g.free2.hi[k]!
         }
@@ -330,9 +357,15 @@ export class Solve {
           const pre = pre3[k]!
           const from = k * groups + i
           const to = k * LANES + j0
-          if (this.keyLo[k]) {
+          const loMode = this.keyLo[k]!
+          if (loMode === 1) {
             for (let y = 0; y < run; y++) {
               groupLo[to + y] = pre + groupLoT[from + y]!
+            }
+          } else if (loMode === 2) {
+            for (let y = 0; y < run; y++) {
+              const l = pre + groupLoT[from + y]!
+              groupLo[to + y] = l < 0 ? 0 : l
             }
           }
           for (let y = 0; y < run; y++) {
@@ -418,9 +451,15 @@ export class Solve {
           const sum0 = pre[k]!
           const from = k * flowers + d
           const to = k * LANES + j0
-          if (this.keyLo[k]) {
+          const loMode = this.keyLo[k]!
+          if (loMode === 1) {
             for (let y = 0; y < run; y++) {
               rowLo[to + y] = sum0 + flowerLoT[from + y]!
+            }
+          } else if (loMode === 2) {
+            for (let y = 0; y < run; y++) {
+              const l = sum0 + flowerLoT[from + y]!
+              rowLo[to + y] = l < 0 ? 0 : l
             }
           }
           for (let y = 0; y < run; y++) {
@@ -432,7 +471,7 @@ export class Solve {
       }
       this.queued += group.len
       if (this.queued >= FLUSH) {
-        this.flush()
+        this.flushRows()
       }
     }
   }
@@ -508,13 +547,18 @@ export class Solve {
   }
 
   /**
-   * Bound what is pending (circlet lanes, then row lanes) and evaluate the
-   * surviving rows with their plume pieces filling the lanes.
+   * Bound what is pending (circlet lanes, then group lanes, then row lanes) and
+   * evaluate the surviving rows with their plume pieces filling the lanes.
    */
   flush(): void {
     // the pending circlet lanes come first: the rows they queue join this flush
     this.boundCirclet()
     this.boundGroups()
+    this.flushRows()
+  }
+
+  /** Bound pending row lanes and evaluate all surviving rows without re-entering circlet/group stages. */
+  private flushRows(): void {
     this.boundRows()
     const g = this.grid
     if (g && this.survivors > 0) {
@@ -557,9 +601,15 @@ export class Solve {
             const sum = this.pool[at + k]!
             const from = k * n + q
             const to = k * LANES + j0
-            if (keyLo[k]) {
+            const loMode = keyLo[k]!
+            if (loMode === 1) {
               for (let y = 0; y < run; y++) {
                 plumeLo[to + y] = sum + g.plumeLoT[from + y]!
+              }
+            } else if (loMode === 2) {
+              for (let y = 0; y < run; y++) {
+                const l = sum + g.plumeLoT[from + y]!
+                plumeLo[to + y] = l < 0 ? 0 : l
               }
             }
             for (let y = 0; y < run; y++) {
@@ -586,10 +636,9 @@ export class Solve {
       return
     }
     const p = this.p
-    const floor = this.floor
     this.plumeIvl.run(this.intervals)
     for (let j = 0; j < n; j++) {
-      if (hopelessLane(p, this.plumeIvl, j, floor)) {
+      if (hopelessLane(p, this.plumeIvl, j, this.floor)) {
         continue
       }
       const group = g.plumeGroups[this.plumeItem[j * 2 + 1]!]!
@@ -644,16 +693,18 @@ export class Solve {
     this.evaluated += lane
     const data = this.lanes.data
     const objective = p.objective * LANES
-    const weakest = this.weakest()
+    let weakest = this.weakest()
     for (let j = 0; j < lane; j++) {
       const value = data[objective + j]!
-      // a failed `>=` so NaN is rejected too, as in GOSolver
-      if (!(value >= weakest)) {
+      // Pad the fast filter so a 1-ULP difference between SLOT_ORDER and
+      // canonical slot order never drops a winning build; `offer` verifies
+      // exact values and constraints in canonical slot order.
+      if (!(upper(value) >= weakest)) {
         continue
       }
       let ok = true
       for (const c of p.constraints) {
-        if (!(data[c.slot * LANES + j]! >= c.min)) {
+        if (!(upper(data[c.slot * LANES + j]!) >= c.min)) {
           ok = false
           break
         }
@@ -670,31 +721,52 @@ export class Solve {
       i[CIRCLET] = g.cols[CIRCLET]!.back[c]!
       i[FLOWER] = g.cols[FLOWER]!.back[d]!
       i[PLUME] = g.cols[PLUME]!.back[laneLast[j]!]!
-      this.offer(value, i)
+      this.offer(i)
+      weakest = this.weakest()
     }
   }
 
   /** The value a build must reach to enter the top N; -Infinity while it is not full. */
   private weakest(): number {
+    if (this.topN <= 0) {
+      return Number.POSITIVE_INFINITY
+    }
     return this.top.length === this.topN
       ? this.top[this.top.length - 1]!.value
       : Number.NEGATIVE_INFINITY
   }
 
-  /** Rank a build against the top N. */
-  private offer(value: number, i: number[]): void {
+  /** Verify a candidate in canonical slot order and rank it against the top N. */
+  private offer(i: number[]): void {
+    const v = this.scalarVal
+    const nk = this.nk
+    const rows = this.table.rows
+    for (let k = 0; k < nk; k++) {
+      let sum = this.base[k]!
+      for (let s = 0; s < rows.length; s++) {
+        sum += rows[s]![i[s]! * nk + k]!
+      }
+      v[k] = sum
+    }
+    evalOne(this.p, v)
+    for (const c of this.p.constraints) {
+      if (!(v[c.slot]! >= c.min)) {
+        return
+      }
+    }
+    const value = v[this.p.objective]!
     if (!(value >= this.weakest())) {
       return
     }
     const top = this.top
-    // best first; ties by artifact indices ascending, so which tied build is
-    // kept does not depend on the walk order
+    // best first; ties by `tieBreak` so which tied build is kept does not
+    // depend on walk order
     let at = top.length
     while (at > 0) {
       const other = top[at - 1]!
       if (
         other.value > value ||
-        (other.value === value && compare(i, other.i) > 0)
+        (other.value === value && this.tieBreak(i, other.i) > 0)
       ) {
         break
       }
