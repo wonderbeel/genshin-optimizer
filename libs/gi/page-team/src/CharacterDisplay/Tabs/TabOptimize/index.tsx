@@ -405,7 +405,7 @@ export default function TabBuild() {
     const cancellationError = new Error()
     try {
       const solver = new GOSolver(problem, status, maxWorkers, {
-        kernel: localStorage.getItem('go-solver-kernel') === 'on',
+        kernel: localStorage.getItem('go-solver-kernel') !== 'off',
       })
       cancelled.then(() => solver.cancel(cancellationError))
 
